@@ -14,6 +14,8 @@ Equalizer APO. Free and open source, built by one person, Windows 11 x64 first.
   overview (13 pages); [.claude/project.md](.claude/project.md) summarises it, read the PDF
   only if a detail is missing there.
 - [docs/rust-for-cpp-csharp.md](docs/rust-for-cpp-csharp.md) - Rust notes for the owner.
+- [docs/references.md](docs/references.md) - curated links per milestone (DSP formulas,
+  existing crates, real-time audio, APO docs). Check it before implementing a milestone.
 - Other folders can have their own `CLAUDE.md` with rules for that part of the code
   (e.g. [crates/CLAUDE.md](crates/CLAUDE.md)). Add one when a folder gets rules that matter
   only there, instead of growing this file.

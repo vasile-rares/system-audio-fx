@@ -14,6 +14,7 @@ optional AI features.
 - Project overview: [docs/system-audio-fx-overview.pdf](docs/system-audio-fx-overview.pdf)
 - Roadmap: [docs/roadmap.md](docs/roadmap.md)
 - Rust notes for C++ / C# developers: [docs/rust-for-cpp-csharp.md](docs/rust-for-cpp-csharp.md)
+- Reading list (DSP, filters, real-time audio, APO): [docs/references.md](docs/references.md)
 
 ## Repository layout
 

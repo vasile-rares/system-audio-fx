@@ -5,7 +5,8 @@ The idea and architecture are described in [system-audio-fx-overview.pdf](system
 section numbers below (§) refer to that document.
 
 Each milestone has a goal, what it delivers, how we know it is done, and the Rust concepts
-it introduces (see [rust-for-cpp-csharp.md](rust-for-cpp-csharp.md)).
+it introduces (see [rust-for-cpp-csharp.md](rust-for-cpp-csharp.md)). Reading material for
+each milestone is in [references.md](references.md).
 
 The order follows two ideas: learn Rust on safe, testable code first, and test the biggest
 platform risk (a custom APO loading on Windows 11, §13) before building anything on top of it.
