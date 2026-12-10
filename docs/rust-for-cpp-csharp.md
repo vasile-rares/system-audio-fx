@@ -1,0 +1,138 @@
+# Rust for C++ and C# developers
+
+Short notes for reading and writing the code in this project. Each concept is compared with
+what you already know from C++ and C#/Java, then linked to the milestone where it first appears
+(see [roadmap.md](roadmap.md)).
+
+For depth: [The Rust Book](https://doc.rust-lang.org/book/) (chapters 1-10 cover M1),
+[Rust by Example](https://doc.rust-lang.org/rust-by-example/), and later
+[The Rustonomicon](https://doc.rust-lang.org/nomicon/) for `unsafe`.
+
+## Tooling
+
+| Rust | C++ | C# |
+|------|-----|----|
+| `cargo` (build, test, deps) | CMake + vcpkg/Conan | `dotnet` CLI + NuGet |
+| crate | library / executable target | project / assembly |
+| workspace | CMake super-project | solution (`.sln`) |
+| `Cargo.toml` | `CMakeLists.txt` | `.csproj` |
+| crates.io | vcpkg registry | nuget.org |
+| `cargo clippy` | clang-tidy | Roslyn analyzers |
+| `cargo fmt` | clang-format | `dotnet format` |
+| `cargo test` (tests live next to the code) | GTest | xUnit / NUnit |
+
+## Ownership and moves (M1)
+
+Every value has exactly one owner. When the owner goes out of scope, the value is dropped
+(destructor runs). Assignment **moves** by default.
+
+- C++: like every object being a `std::unique_ptr` / move-only type, with RAII everywhere,
+  except the compiler forbids using a moved-from value.
+- C#: no garbage collector. Memory is freed deterministically, like `using`/`Dispose` on
+  everything, automatically.
+
+```rust
+let a = vec![1.0_f32, 2.0];
+let b = a;          // moved; using `a` now is a compile error
+let c = b.clone();  // explicit deep copy
+```
+
+Small plain types (`f32`, `u32`, `bool`, structs marked `Copy`) are copied instead of moved.
+
+## Borrowing (M1)
+
+Instead of copying, you lend a reference:
+
+- `&T`: shared, read-only reference. Any number at once.
+- `&mut T`: exclusive, mutable reference. Only one, and no `&T` at the same time.
+
+C++ comparison: `const T&` and `T&`, but the compiler proves no reference outlives its
+data and no one mutates something another reference is reading. This removes dangling
+pointers and data races at compile time. That is why `process(&mut self, buf: &mut AudioBuffer)`
+in the `Effect` trait is safe without locks.
+
+## Structs, `impl`, traits (M1)
+
+```rust
+pub struct Gain { factor: f32 }
+
+impl Gain {                              // methods, like a class body
+    pub fn new(db: f32) -> Self { Self { factor: 10f32.powf(db / 20.0) } }
+}
+
+pub trait Effect {                       // like a C# interface / C++ pure virtual class
+    fn process(&mut self, buf: &mut [f32]);
+}
+
+impl Effect for Gain {
+    fn process(&mut self, buf: &mut [f32]) {
+        for s in buf { *s *= self.factor; }
+    }
+}
+```
+
+- No inheritance of data. Behaviour is shared through traits.
+- `Box<dyn Effect>` = heap object called through a vtable (C++ `unique_ptr<IEffect>`,
+  C# interface reference). Used for the effect chain.
+- `fn f<T: Effect>(e: T)` = generics resolved at compile time (C++ templates with concepts).
+
+## Enums and `match` (M1)
+
+Rust enums carry data (like `std::variant`, or a C# discriminated union that the language
+doesn't have yet). `match` must handle every case.
+
+```rust
+enum FilterKind { Peaking { gain_db: f32, q: f32 }, LowShelf { gain_db: f32 }, HighPass }
+```
+
+`Option<T>` replaces null: either `Some(value)` or `None`.
+
+## Errors: `Result` instead of exceptions (M1)
+
+```rust
+fn load(path: &Path) -> Result<Preset, Error> {
+    let text = std::fs::read_to_string(path)?;   // `?` returns early on error
+    Ok(parse(&text)?)
+}
+```
+
+No exceptions. Errors are return values, like C++ `std::expected`. `panic!` exists, but means
+"bug", like an assertion failure. In this project a panic must never cross into
+`audiodg.exe`: it is caught at the COM boundary and the engine switches to bypass (M2).
+That is also why clippy warns on `unwrap()` / `expect()`.
+
+## Lifetimes (M1-M3)
+
+Annotations like `&'a [f32]` tell the compiler how long a reference is valid. Most of the
+time they are inferred. When the compiler asks for one, it is pointing at a real question:
+"which data does this reference come from?"
+
+## Threads: `Send`, `Sync`, `Arc`, atomics (M3)
+
+- `Send`: safe to move to another thread. `Sync`: safe to share between threads.
+  The compiler checks these automatically: data races are compile errors.
+- `Arc<T>` = `std::shared_ptr<T>` with atomic refcount. `Mutex<T>` wraps the data it protects
+  (you cannot touch the data without locking).
+- On the audio thread we avoid `Mutex` and allocation entirely, and use atomics and
+  lock-free swaps instead (§7 of the overview).
+
+## `unsafe` and FFI (M2)
+
+`unsafe { ... }` allows raw pointers, calling C/COM functions and similar. It doesn't turn the
+checks off; it marks the places where *you* guarantee the rules. The goal is to keep it in a
+thin layer (the APO crate) and expose safe functions to the rest of the code. The `windows`
+crate generates Rust bindings for COM interfaces, similar to C++/WinRT.
+
+## Memory layout (M4)
+
+`#[repr(C)]` gives a struct C layout, needed for shared memory between processes.
+Without it, Rust may reorder fields.
+
+## Common surprises
+
+- Variables are immutable by default: `let mut x`.
+- No implicit numeric conversion: `x as f32`.
+- Integer overflow panics in debug builds, wraps in release.
+- Strings: `String` (owned, like `std::string`) vs `&str` (borrowed view, like `std::string_view`).
+- Macros end in `!`: `println!`, `vec!`, `assert_eq!`.
+- The last expression in a block, without `;`, is its value (no `return` needed).

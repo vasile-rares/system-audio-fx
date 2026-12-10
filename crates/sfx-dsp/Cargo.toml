@@ -1,0 +1,12 @@
+[package]
+name = "sfx-dsp"
+description = "Platform-independent DSP building blocks (filters, gain, smoothing)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

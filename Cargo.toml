@@ -1,0 +1,30 @@
+# Cargo workspace: one repository, several crates (think "solution with several projects").
+# New crates are added to `members` when their milestone starts (see docs/roadmap.md).
+[workspace]
+resolver = "3"
+members = [
+    "crates/sfx-dsp",
+    "crates/sfx-engine",
+]
+
+# Shared metadata that member crates inherit with `field.workspace = true`.
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "TBD" # decided before the first public release (roadmap: Release)
+repository = "https://github.com/vasile-rares/system-audio-fx"
+
+# Shared lint settings; each crate opts in with `[lints] workspace = true`.
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+# The audio thread must not panic: prefer explicit error handling over unwrap/expect.
+unwrap_used = "warn"
+expect_used = "warn"
+
+[profile.release]
+debug = "line-tables-only" # keep symbols for crash reports from audiodg.exe
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,13 @@
+[package]
+name = "sfx-engine"
+description = "Effect interface, effect graph and configuration model."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# `sfx-dsp = { path = "../sfx-dsp" }` gets added in M1, once the engine uses it.
+
+[lints]
+workspace = true
