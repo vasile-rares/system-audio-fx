@@ -84,6 +84,17 @@ still does the trigonometry; until M3 routes changes through a non-audio thread 
 be called from the audio thread. Also: `ParametricEq` bands have a fixed type (peaking,
 shelf, pass) and live frequency, gain and Q; gain is ignored on low/high-pass bands.
 
+### D-14 · `sfx-wav-cli`: a library plus a thin binary, temporary JSON preset
+The tool's logic (preset parsing, streaming WAV processing) lives in `lib.rs` and
+`main.rs` only parses arguments and prints, so everything is unit-testable and a few tests
+also run the real binary. It streams the file in 512-frame blocks and writes the same sample
+format as it read. Libraries: `hound` (WAV), `serde` + `serde_json` (preset), `clap`
+(arguments), `anyhow` (errors with context in an application crate). The JSON preset format
+is **provisional**: it only has to drive the EQ for now, and the real config format is
+decided in M3 (open decision below). Unknown fields and band types are errors, not ignored,
+and values outside the EQ's ranges are limited with a warning. Alternative rejected:
+reading the whole file into memory (simpler, but long files would not fit).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

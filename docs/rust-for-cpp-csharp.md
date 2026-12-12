@@ -186,6 +186,28 @@ or time simply means "no smoothing". Integer to float (`n as f32`) rounds.
 - A struct holding `Vec<Vec<Biquad>>` owns everything inside it; dropping the EQ frees it all,
   and `Send` is inferred because every part is `Send`.
 
+## A real program: `lib.rs` + `main.rs`, `serde`, `anyhow`, `Drop` (M1)
+
+- A crate with both `src/lib.rs` and `src/main.rs` is a library **and** an executable.
+  `main.rs` is thin (arguments, printing); the logic is in the library so tests can call it.
+  Files in `tests/` are separate crates that use only the public API, and
+  `env!("CARGO_BIN_EXE_<name>")` gives the path of the built binary to run it for real.
+- **`serde`**: `#[derive(Deserialize)]` generates the JSON parser from the type, like C#
+  `System.Text.Json` but at compile time and without reflection. `#[serde(tag = "type")]` on
+  an enum picks the variant from the `"type"` field; `deny_unknown_fields` turns typos into
+  errors; `#[serde(default = "f")]` fills a missing field.
+- **Generics with bounds**: `fn process<R: Read, W: Write + Seek>(input: R, output: W)` takes
+  any reader and writer: a file in the real tool, an in-memory `Cursor<Vec<u8>>` in tests
+  (C++: templates with concepts; C#: `where T : Stream`-style constraints).
+- **`Box<dyn Iterator<Item = ...> + '_>`**: one return type for several different iterator
+  types, chosen at run time (C#: `IEnumerable<T>`). The `'_` says it borrows from the reader.
+- **`anyhow::Result` and `.context("...")`**: for applications, any error type fits in one
+  `anyhow::Error`, and `.context` stacks a human sentence on top ("cannot read the preset X:
+  caused by: ..."). `main` returning `Result` prints the chain and exits with code 1. Libraries
+  that others depend on use their own error enums instead (like `BufferError`).
+- **`Drop`**: the destructor. `TempDir` in `tests/cli.rs` deletes its folder when it goes out
+  of scope, even if the test panics (C++ RAII; C# `IDisposable` + `using`, but automatic).
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

@@ -24,6 +24,7 @@ optional AI features.
 crates/
   sfx-dsp/      DSP building blocks (filters, smoothing); no Windows code
   sfx-engine/   Effect interface, effect graph, configuration
+  sfx-wav-cli/  offline tool: applies an EQ preset to a WAV file
 docs/           overview, architecture, decisions, roadmap, notes
 ```
 
@@ -41,6 +42,19 @@ cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
+
+## Trying an EQ on a WAV file
+
+```sh
+cargo run -p sfx-wav-cli -- input.wav output.wav --preset crates/sfx-wav-cli/presets/example.json
+```
+
+Put your own audio in `test-audio/` (ignored by git, so big files are never committed) and
+keep presets in `crates/sfx-wav-cli/presets/`.
+
+The preset is a JSON list of bands (`peaking`, `low_shelf`, `high_shelf`, `low_pass`,
+`high_pass`); see [example.json](crates/sfx-wav-cli/presets/example.json). The output keeps
+the input's format (16, 24, 32-bit integer or 32-bit float).
 
 ## Licence
 

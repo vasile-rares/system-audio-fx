@@ -36,8 +36,13 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   Parameter smoothing too (`SmoothedValue`, linear ramp), 9 more tests.
   `Biquad::glide_to` (coefficients move in a line over 10 ms) and `ParametricEq` in
   `sfx-engine`, the first effect: any number of bands, live frequency/gain/Q, 28 + 25 tests.
-- **Next:** preamp with automatic headroom and gain/balance (these use `SmoothedValue`),
-  then the `sfx-wav-cli` tool and the benchmark.
+  `sfx-wav-cli in.wav out.wav --preset eq.json` works (16/24/32-bit int and 32-bit float,
+  streamed; 16 unit + 6 end-to-end tests). A 1 kHz tone through a +6 dB band measured
+  +6.0 dB in the output file. Still to do for M1: **listen to a real file** (the "done
+  when" test), preamp with automatic headroom, gain/balance (these use `SmoothedValue`) and
+  the `criterion` benchmark.
+- **Next:** the owner listens to the EQ on a real song; then preamp/headroom, gain/balance
+  and the benchmark.
 - **Open questions:** none blocking M1. The UI framework and the licence are decided later
   (see [DECISIONS.md](DECISIONS.md), "Open").
 
