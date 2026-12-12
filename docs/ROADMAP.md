@@ -25,6 +25,18 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M9 | AI features | |
 | R | First public release | |
 
+## Where we are
+
+- **Done:** M0 - toolchain, Cargo workspace with `sfx-dsp` and `sfx-engine` (both empty),
+  README, docs, CLAUDE.md files.
+- **Next:** M1 - the `Effect` trait and `AudioBuffer` in `sfx-engine`, then the biquad filter
+  in `sfx-dsp`.
+- **Open questions:** none blocking M1. The UI framework and the licence are decided later
+  (see [DECISIONS.md](DECISIONS.md), "Open").
+
+Updated at the end of every task, together with [ARCHITECTURE.md](ARCHITECTURE.md) and
+[DECISIONS.md](DECISIONS.md).
+
 ---
 
 ## M0 · Setup

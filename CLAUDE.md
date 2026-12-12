@@ -8,8 +8,12 @@ Equalizer APO. Free and open source, built by one person, Windows 11 x64 first.
 - [.claude/project.md](.claude/project.md) - the application plan: goals, architecture,
   effects, plugins, AI, settled vs open decisions, known challenges. Read it before design
   or architecture work.
-- [docs/roadmap.md](docs/roadmap.md) - milestones and current status. Check which milestone
-  is in progress before starting work.
+- [docs/ROADMAP.md](docs/ROADMAP.md) - milestones and current status (what is done, what is
+  next). Check which milestone is in progress before starting work.
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) - how the parts are connected: processes,
+  crates, data flow; marks what exists now vs what is planned.
+- [docs/DECISIONS.md](docs/DECISIONS.md) - why X was chosen over Y, a few lines per decision;
+  also the list of open decisions.
 - [docs/system-audio-fx-overview.pdf](docs/system-audio-fx-overview.pdf) - the original
   overview (13 pages); [.claude/project.md](.claude/project.md) summarises it, read the PDF
   only if a detail is missing there.
@@ -35,8 +39,13 @@ settled; decide them when the roadmap reaches them, and ask the owner.
   code just written.
 - Chat in Romanian; code, comments and docs in the repo in English.
 - Small, working steps that build and pass the checks, over large unfinished changes.
-- Keep [docs/roadmap.md](docs/roadmap.md) and [.claude/project.md](.claude/project.md) up to
+- Keep [docs/ROADMAP.md](docs/ROADMAP.md) and [.claude/project.md](.claude/project.md) up to
   date when plans change.
+- **End of every task, before saying it is done:** update [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+  (crates, connections, status), [docs/DECISIONS.md](docs/DECISIONS.md) (new or changed
+  decisions, 3-4 lines each, with the alternative rejected) and [docs/ROADMAP.md](docs/ROADMAP.md)
+  ("Where we are" and the status table). If nothing changed in one of them, leave it alone and
+  say so in one line.
 
 ## Non-negotiables
 

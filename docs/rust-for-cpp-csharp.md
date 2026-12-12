@@ -2,7 +2,7 @@
 
 Short notes for reading and writing the code in this project. Each concept is compared with
 what you already know from C++ and C#/Java, then linked to the milestone where it first appears
-(see [roadmap.md](roadmap.md)).
+(see [ROADMAP.md](ROADMAP.md)).
 
 For depth: [The Rust Book](https://doc.rust-lang.org/book/) (chapters 1-10 cover M1),
 [Rust by Example](https://doc.rust-lang.org/rust-by-example/), and later

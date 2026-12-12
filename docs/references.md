@@ -1,7 +1,7 @@
 # References
 
 Reading material and code to learn from, grouped by the milestone where it helps
-(see [roadmap.md](roadmap.md)). Each entry says why it matters for this project.
+(see [ROADMAP.md](ROADMAP.md)). Each entry says why it matters for this project.
 
 Licences matter: read code for ideas, but only copy from sources whose licence fits the
 project (the project licence is still open). GPL code is read-only for now.

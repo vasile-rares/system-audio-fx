@@ -4,7 +4,7 @@ A text version of [system-audio-fx-overview.pdf](../docs/system-audio-fx-overvie
 (§ numbers refer to it), kept for Claude so the PDF doesn't need to be read every time. It
 describes current thinking, not a fixed specification: when the owner changes an idea, update
 this file (and the PDF's ideas are then superseded). The step-by-step plan lives in
-[docs/roadmap.md](../docs/roadmap.md).
+[docs/ROADMAP.md](../docs/ROADMAP.md).
 
 ## What it is (§1-2)
 
@@ -137,7 +137,7 @@ zero-latency effect variants; ARM64 and Windows 10 support.
 ## Known challenges (§13)
 
 - Microsoft could restrict third-party APOs (Windows 11 requires CAPX APIs for APOs shipped
-  with new drivers) → verify loading a custom APO on Windows 11 first ([roadmap](../docs/roadmap.md) M2).
+  with new drivers) → verify loading a custom APO on Windows 11 first ([roadmap](../docs/ROADMAP.md) M2).
 - Driver updates remove the registration → install service repairs it.
 - "Audio enhancements" disabled → APO does nothing; detect and guide the user.
 - Exclusive mode bypasses APOs; call apps may use RAW mode → document it.

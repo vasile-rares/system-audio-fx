@@ -12,7 +12,9 @@ optional AI features.
 > **Status:** concept / early development. Nothing usable yet.
 
 - Project overview: [docs/system-audio-fx-overview.pdf](docs/system-audio-fx-overview.pdf)
-- Roadmap: [docs/roadmap.md](docs/roadmap.md)
+- Roadmap: [docs/ROADMAP.md](docs/ROADMAP.md)
+- Architecture: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Decisions: [docs/DECISIONS.md](docs/DECISIONS.md)
 - Rust notes for C++ / C# developers: [docs/rust-for-cpp-csharp.md](docs/rust-for-cpp-csharp.md)
 - Reading list (DSP, filters, real-time audio, APO): [docs/references.md](docs/references.md)
 
@@ -22,7 +24,7 @@ optional AI features.
 crates/
   sfx-dsp/      DSP building blocks (filters, smoothing); no Windows code
   sfx-engine/   Effect interface, effect graph, configuration
-docs/           overview, roadmap, notes
+docs/           overview, architecture, decisions, roadmap, notes
 ```
 
 More crates (APO, IPC, tray service, install service, plugin host, interface) are added as

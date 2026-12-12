@@ -1,0 +1,65 @@
+# Decisions
+
+Why X was chosen over Y, in a few lines per decision. Newest decisions go at the end of their
+section. When a decision changes, don't delete it: mark it **Superseded by D-nn** and add the
+new one, so the reasoning stays traceable. Context: [ARCHITECTURE.md](ARCHITECTURE.md),
+[ROADMAP.md](ROADMAP.md).
+
+Format: **Decision** - *chosen* over *alternative*. Why. Cost / when to revisit.
+
+## Settled
+
+### D-01 · APO instead of a virtual audio device
+Chose an Audio Processing Object over a virtual audio driver. An APO adds no extra buffer
+and needs no signed kernel driver. The cost: no reliable per-app effects, and a crash
+affects all system audio. The engine stays independent of the APO host, so a virtual-device
+mode can be added later. Risk to check first: M2 (does Windows 11 load a custom APO?).
+
+### D-02 · Rust instead of C++
+Engine, services and interface are written in Rust. Memory safety matters in a DLL loaded
+into a system process, and the owner wants to learn Rust. Cost: the COM/APO ecosystem is
+thinner than in C++, so some `unsafe` FFI is expected, kept in the platform crates.
+
+### D-03 · Audio never stops because of this app
+On any error the engine falls back to bypass; the engine works without the rest of the app.
+This ranks above features and above performance. It is why panics are caught at the COM
+boundary and why plugins are opt-in with a watchdog.
+
+### D-04 · Small latency over zero latency
+About 5 ms or less of added latency is accepted for simpler, more robust code. Zero-latency
+variants of effects are left as an open option for later. Each effect declares its latency
+and the engine reports the total to Windows.
+
+### D-05 · Config file is the source of truth; shared memory for live data
+The versioned file in `ProgramData` holds the state (survives restarts, readable if the
+service is dead). Shared memory carries only live parameters and meters, so the audio thread
+never waits on anything. Alternative rejected: everything over a pipe, which could block.
+
+### D-06 · One `Effect` trait for everything
+Built-in effects and CLAP/VST3 plugins share one interface, so the graph, bypass and
+latency logic exist once. Cost: plugin adapters must hide format differences.
+
+### D-07 · Two crates first: `sfx-dsp` and `sfx-engine`, platform-free
+DSP and the effect interface have no Windows code, so they are testable anywhere and usable
+in an offline WAV tool. Chose a workspace of small crates over one big crate: enforces the
+boundary at the dependency level instead of by discipline.
+
+### D-08 · Windows 11 x64 first
+Windows 10, ARM64, macOS and Linux are out of scope for v1. Supporting more targets would
+slow the APO spike, which is the biggest risk.
+
+### D-09 · Free and open source, no commercial goal
+Built by one person for the community. The licence itself is still open (see below).
+
+## Open
+
+Decided when the roadmap reaches them; ask the owner first.
+
+- **UI framework:** GPUI, Tauri or Slint. Prototype the EQ curve in each (M6).
+- **Licence:** GPL-3.0, MIT or other. Before the first public release; until then GPL code
+  is read-only reference.
+- **APO implementation:** `tympan-apo` or direct COM with the `windows` crate (M2).
+- **External plugins:** in the engine with a watchdog, or in a separate process (M8).
+- **Config format:** own format vs Equalizer APO import (M3).
+- **Noise suppression:** RNNoise vs DeepFilterNet (M9).
+- **Own WASM plugin SDK, ARM64, Windows 10:** later, no date.
