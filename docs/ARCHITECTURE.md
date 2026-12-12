@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M1, step 7 (`Balance`, and `--gain` / `--balance` in the tool).
+Last updated: end of M1 (benchmark added). Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -81,6 +81,26 @@ Rules that keep the structure honest:
 
 `Effect::process` and everything it calls: no allocation, locks, I/O, logging or panicking
 paths. Details in [crates/CLAUDE.md](../crates/CLAUDE.md).
+
+## Measured cost
+
+`cargo bench -p sfx-engine` (criterion), one 10 ms block (480 frames, stereo, 48 kHz, noise
+input), AMD Ryzen 7 7840HS. "CPU" is the time divided by the 10 ms the block lasts. Other
+machines will differ; measure again inside the APO in M3.
+
+| What | Time per block | CPU of one core |
+|------|---------------:|----------------:|
+| empty EQ (loop overhead only) | 0.59 us | 0.006 % |
+| EQ, 1 band | 2.7 us | 0.03 % |
+| EQ, 10 bands | 20.1 us | 0.20 % |
+| EQ, 10 bands, silence in | 21.3 us | 0.21 % |
+| EQ, 10 bands, every band gliding | 27.7 us | 0.28 % |
+| preamp + EQ 10 bands + balance | 20.2 us | 0.20 % |
+| `set_param` on one band (control side) | 47 ns | - |
+| `headroom_db`, 10 bands (control side) | 252 us | - |
+
+A 10-band EQ runs about 500 times faster than real time, well inside the 1-2 % target. Silence
+costs the same as sound, so the "close to zero CPU during silence" target is not met yet.
 
 ## Not decided yet
 

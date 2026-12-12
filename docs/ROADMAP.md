@@ -14,8 +14,8 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | # | Milestone | Status |
 |---|-----------|--------|
 | M0 | Setup | done |
-| M1 | DSP core, offline | in progress |
-| M2 | APO spike (go / no-go) | |
+| M1 | DSP core, offline | done |
+| M2 | APO spike (go / no-go) | next |
 | M3 | Engine inside the APO | |
 | M4 | Tray service and IPC | |
 | M5 | Install service | |
@@ -27,29 +27,22 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 
 ## Where we are
 
-- **Done:** M0 - toolchain, Cargo workspace with `sfx-dsp` and `sfx-engine` (both empty),
-  README, docs, CLAUDE.md files.
-- **In progress:** M1. Written: `Effect` trait, `AudioBuffer`, `StreamConfig`, `ParamInfo` in
-  `sfx-engine`, with 12 unit tests; build, test, clippy and fmt pass.
-  Also written: the biquad filter in `sfx-dsp` (low/high pass, peaking, low/high shelf), 14
-  tests including frequency response against known values.
-  Parameter smoothing too (`SmoothedValue`, linear ramp), 9 more tests.
-  `Biquad::glide_to` (coefficients move in a line over 10 ms) and `ParametricEq` in
-  `sfx-engine`, the first effect: any number of bands, live frequency/gain/Q, 28 + 25 tests.
-  `sfx-wav-cli in.wav out.wav --preset eq.json` works (16/24/32-bit int and 32-bit float,
-  streamed; 16 unit + 6 end-to-end tests). A 1 kHz tone through a +6 dB band measured
-  +6.0 dB in the output file.
-  The owner listened to the exaggerated preset: more bass, as expected, but it **clipped**
-  (5572 and 56642 samples on the two test files). Fixed with `Preamp` and automatic
-  headroom (`ParametricEq::headroom_db`); now 0 clipped samples, `--no-headroom` switches it
-  off. Tests: 41 in `sfx-engine`, 18 + 9 in `sfx-wav-cli`.
-  The owner's sweep file was checked against the theoretical curve: within 0.34 dB.
-  `Balance` is done and the tool has `--gain` and `--balance` (53 tests in `sfx-engine`,
-  18 + 15 in `sfx-wav-cli`).
-- **Next:** the `criterion` benchmark (10-band EQ on stereo), which closes M1. After that
-  M2, the APO spike.
-- **Open questions:** none blocking M1. The UI framework and the licence are decided later
-  (see [DECISIONS.md](DECISIONS.md), "Open").
+- **Done:** M0 (setup) and M1 (DSP core, offline).
+  - M1 delivered: the `Effect` trait with `AudioBuffer` and `ParamInfo`; `Biquad`,
+    `SmoothedValue` and coefficient gliding in `sfx-dsp`; the effects `ParametricEq`,
+    `Preamp` (with automatic headroom) and `Balance` in `sfx-engine`; and the tool
+    `sfx-wav-cli` (`--preset`, `--no-headroom`, `--gain`, `--balance`).
+  - Checked: 28 + 53 unit tests and 18 + 15 tests in the tool; the owner listened to the
+    result; a sweep file measured within 0.34 dB of the theoretical curve; no clipping with
+    headroom on.
+  - Cost (`cargo bench -p sfx-engine`, Ryzen 7 7840HS): a 10-band stereo EQ takes 20 us per
+    10 ms block, 0.2 % of one core (target 1-2 %); see "Measured cost" in
+    [ARCHITECTURE.md](ARCHITECTURE.md).
+- **Next:** M2, the APO spike: can Windows 11 load our own DLL in `audiodg.exe`? Before
+  starting, decide `tympan-apo` vs direct COM with the `windows` crate (use `/grilling`).
+- **Open questions:** the APO implementation (blocks M2, see [DECISIONS.md](DECISIONS.md),
+  "Open"). The UI framework, the licence and the config format are decided later.
+- **Known gap from M1:** silence still costs as much as sound (no skip yet); planned in M3.
 
 Updated at the end of every task, together with [ARCHITECTURE.md](ARCHITECTURE.md) and
 [DECISIONS.md](DECISIONS.md).

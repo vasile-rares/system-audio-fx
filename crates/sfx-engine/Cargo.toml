@@ -11,3 +11,10 @@ sfx-dsp = { path = "../sfx-dsp" }
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "effects"
+harness = false

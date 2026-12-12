@@ -41,6 +41,7 @@ cargo build
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt
+cargo bench -p sfx-engine   # CPU cost of the effects (takes about a minute)
 ```
 
 ## Trying an EQ on a WAV file

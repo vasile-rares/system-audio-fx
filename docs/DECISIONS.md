@@ -117,6 +117,17 @@ it would lower the centre by 3 dB) and a dB-law fader. Only channels 0 and 1 are
 mono and the other surround channels pass through, and the tool warns on a mono file.
 Revisit if surround balance (front/back) is wanted.
 
+### D-17 · Benchmarks: criterion, one 10 ms block, setup not timed
+`crates/sfx-engine/benches/effects.rs` times one block of 480 stereo frames (the usual APO
+period) on reproducible noise, with a fresh copy of the input per run (the copy is outside
+the timing, so repeated runs cannot grow the signal). Criterion without its default features
+(no plotters, no HTML reports): text output only, faster to build. Alternative rejected:
+timing a loop of many blocks by hand, which gives no statistics or outlier detection. The
+measured cost is in [ARCHITECTURE.md](ARCHITECTURE.md). One result changes how D-13 reads:
+`set_param` costs 47 ns and one gliding block only 7.6 us more than a steady one, so
+recomputing coefficients on the audio thread would have been affordable too; D-13 stands
+because it keeps the audio thread's work predictable, not because it saves CPU.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

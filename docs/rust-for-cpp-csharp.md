@@ -234,6 +234,22 @@ bindings need a fixed size); C# 11 has list patterns (`is [var l, var r, ..]`) b
 copy values instead of binding references. This is how `Balance` touches only the first two
 channels of a surround frame.
 
+## Benchmarks (M1)
+
+- A file in `benches/` is a program of its own. `[[bench]] name = "effects"` with
+  `harness = false` in `Cargo.toml` tells Cargo that the file brings its own `main` (the one
+  `criterion_main!` generates) instead of the built-in test runner. `cargo bench` builds it
+  with optimisations; `cargo test` and `cargo build` leave it alone, `cargo clippy
+  --all-targets` still checks it.
+- `criterion` (C#: BenchmarkDotNet; C++: Google Benchmark) runs the code thousands of times
+  and reports a time with a confidence range. `iter_batched_ref(setup, routine, ...)` runs the
+  setup outside the timing and hands the routine a `&mut` to what it made, here a fresh copy
+  of the audio block.
+- `std::hint::black_box(x)` hides a value from the optimiser, so it cannot delete the work
+  because the result is never used (same idea as `benchmark::DoNotOptimize` in C++).
+- `#![allow(clippy::unwrap_used)]` at the top of the file switches a lint off for that file
+  only; here because a benchmark may `unwrap`, the audio thread may not.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.
