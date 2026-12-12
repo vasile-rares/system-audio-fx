@@ -58,7 +58,9 @@ the input's format (16, 24, 32-bit integer or 32-bit float).
 
 Boosting bands can push the sound above full scale and make it clip, so the tool lowers
 the volume first by the EQ's largest boost ("automatic headroom"). Add `--no-headroom` to
-switch that off and compare.
+switch that off and compare. `--gain 6` adds 6 dB to that preamp (to win back the volume
+headroom took) and `--balance -0.5` turns the right channel down by 6 dB (-1 is all left,
+1 is all right). The chain is: preamp, EQ, balance.
 
 ## Licence
 

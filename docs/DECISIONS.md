@@ -107,6 +107,16 @@ music is often a few dB quieter than strictly needed. In the CLI the chain is a 
 (`Vec<Box<dyn Effect>>`, preamp then EQ); the real effect graph comes in M3. The preamp
 range is -60 to +24 dB, so an EQ boosting more than 60 dB in total is not fully covered.
 
+### D-16 · Gain is the preamp; `Balance` only turns the opposite side down
+The roadmap's "gain/balance" became one new effect, `Balance` (-1 left to +1 right); the
+gain stage already exists as `Preamp`, so the tool adds `--gain` to the preamp instead of a
+second gain effect. This also lets the user win back the volume that headroom took. Balance
+attenuates the opposite channel linearly in amplitude and never boosts (+0.5 gives -6 dB on
+the left, +1 silences it). Rejected: an equal-power pan law (made for panning a mono source,
+it would lower the centre by 3 dB) and a dB-law fader. Only channels 0 and 1 are affected;
+mono and the other surround channels pass through, and the tool warns on a mono file.
+Revisit if surround balance (front/back) is wanted.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

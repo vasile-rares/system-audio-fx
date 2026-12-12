@@ -224,6 +224,16 @@ or time simply means "no smoothing". Integer to float (`n as f32`) rounds.
 - Floats have `-0.0`: `-x` of `0.0` is `-0.0`, which prints as "-0.0". `0.0 - x` gives
   `+0.0`. The same holds in C++ and C#.
 
+## Slice patterns (M1)
+
+`if let [left, right, ..] = frame { *left *= l; *right *= r; }` matches a slice by its shape:
+"at least two elements; call the first two `left` and `right`, ignore the rest". It binds
+mutable references to them, and when the slice is shorter (a mono frame) it simply does not
+match, so there is no `frame[1]` that could panic. C++ has nothing like it (structured
+bindings need a fixed size); C# 11 has list patterns (`is [var l, var r, ..]`) but they
+copy values instead of binding references. This is how `Balance` touches only the first two
+channels of a surround frame.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

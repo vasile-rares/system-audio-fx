@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M1, step 6 (`Preamp` and automatic headroom).
+Last updated: M1, step 7 (`Balance`, and `--gain` / `--balance` in the tool).
 
 ## Big picture
 
@@ -48,8 +48,8 @@ Dependencies point downwards: a crate only knows the ones below it.
 | Crate | Purpose | Status |
 |-------|---------|--------|
 | [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind`, `SmoothedValue` exist (M1) |
-| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp` exist (M1); depends on `sfx-dsp`; graph and config planned |
-| [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with a JSON EQ preset, offline | exists (M1); binary + library, uses `sfx-engine`; runs preamp then EQ |
+| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); depends on `sfx-dsp`; graph and config planned |
+| [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with a JSON EQ preset, offline | exists (M1); binary + library, uses `sfx-engine`; runs preamp, EQ, balance |
 | `sfx-apo` | the APO: COM glue and panic boundary | planned (M2) |
 | `sfx-ipc` | shared memory layout, pipe protocol | planned (M4) |
 | `sfx-tray` | tray service | planned (M4) |

@@ -43,8 +43,11 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   (5572 and 56642 samples on the two test files). Fixed with `Preamp` and automatic
   headroom (`ParametricEq::headroom_db`); now 0 clipped samples, `--no-headroom` switches it
   off. Tests: 41 in `sfx-engine`, 18 + 9 in `sfx-wav-cli`.
-- **Next:** the owner listens again with headroom on; then gain/balance and the `criterion`
-  benchmark, which close M1.
+  The owner's sweep file was checked against the theoretical curve: within 0.34 dB.
+  `Balance` is done and the tool has `--gain` and `--balance` (53 tests in `sfx-engine`,
+  18 + 15 in `sfx-wav-cli`).
+- **Next:** the `criterion` benchmark (10-band EQ on stereo), which closes M1. After that
+  M2, the APO spike.
 - **Open questions:** none blocking M1. The UI framework and the licence are decided later
   (see [DECISIONS.md](DECISIONS.md), "Open").
 

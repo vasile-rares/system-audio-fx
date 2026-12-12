@@ -251,3 +251,148 @@ fn an_eq_that_only_cuts_needs_no_preamp() {
         stdout(&result)
     );
 }
+
+const EMPTY_PRESET: &str = r#"{ "bands": [] }"#;
+
+fn read_i16(path: &Path) -> Vec<i16> {
+    WavReader::open(path)
+        .unwrap()
+        .samples::<i16>()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn write_mono_tone(path: &Path) {
+    let spec = WavSpec {
+        channels: 1,
+        ..SPEC
+    };
+    let mut writer = WavWriter::create(path, spec).unwrap();
+    for n in 0..4_410 {
+        let t = f64::from(n) / 44_100.0;
+        let s = ((2.0 * std::f64::consts::PI * 440.0 * t).sin() * 8_000.0) as i16;
+        writer.write_sample(s).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+#[test]
+fn balance_turns_the_opposite_channel_down() {
+    let dir = TempDir::new("balance");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_tone(&input);
+    write_preset(&preset, EMPTY_PRESET);
+
+    let result = run_with(&[&input, &output, &preset], &["--balance", "0.5"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("balance: +0.50"),
+        "{}",
+        stdout(&result)
+    );
+
+    let (before, after) = (read_i16(&input), read_i16(&output));
+    for (b, a) in before
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(after.as_chunks::<2>().0)
+    {
+        assert!(
+            (i32::from(b[0]) / 2 - i32::from(a[0])).abs() <= 1,
+            "left {b:?} {a:?}"
+        );
+        assert_eq!(b[1], a[1], "right changed");
+    }
+}
+
+#[test]
+fn a_negative_balance_works_as_a_separate_argument() {
+    let dir = TempDir::new("balanceneg");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_tone(&input);
+    write_preset(&preset, EMPTY_PRESET);
+
+    let result = run_with(&[&input, &output, &preset], &["--balance", "-1"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    let after = read_i16(&output);
+    let frames = after.as_chunks::<2>().0;
+    assert!(frames.iter().all(|f| f[1] == 0));
+    assert!(frames.iter().any(|f| f[0] != 0));
+}
+
+#[test]
+fn gain_is_added_to_the_preamp() {
+    let dir = TempDir::new("gain");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_tone(&input);
+    write_preset(&preset, EMPTY_PRESET);
+
+    let result = run_with(&[&input, &output, &preset], &["--gain", "6"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("preamp: 6.0 dB (headroom 0.0 dB, gain +6.0 dB)"),
+        "{}",
+        stdout(&result)
+    );
+    // +6 dB is a factor of 1.995.
+    let (before, after) = (read_i16(&input), read_i16(&output));
+    for (b, a) in before.iter().zip(&after) {
+        let expected = f64::from(*b) * 1.995_262;
+        assert!((f64::from(*a) - expected).abs() <= 2.0, "{b} -> {a}");
+    }
+}
+
+#[test]
+fn gain_can_win_back_the_headroom() {
+    let dir = TempDir::new("gainback");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_loud_tone(&input);
+    write_preset(&preset, BOOST_PRESET);
+
+    // Headroom is -12 dB; +12 dB of gain puts the preamp back at 0 and the boost clips.
+    let result = run_with(&[&input, &output, &preset], &["--gain", "12"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("preamp: 0.0 dB (headroom -12.0 dB, gain +12.0 dB)"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(stderr(&result).contains("clipped"), "{}", stderr(&result));
+}
+
+#[test]
+fn values_out_of_range_are_limited_with_a_warning() {
+    let dir = TempDir::new("limits");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_tone(&input);
+    write_preset(&preset, EMPTY_PRESET);
+
+    let result = run_with(
+        &[&input, &output, &preset],
+        &["--balance", "3", "--gain", "100"],
+    );
+    assert!(result.status.success(), "{}", stderr(&result));
+    let err = stderr(&result);
+    assert!(
+        err.contains("balance: 3 is outside -1..1, using 1"),
+        "{err}"
+    );
+    assert!(
+        err.contains("preamp: 100.0 dB is outside the allowed range, using 24.0 dB"),
+        "{err}"
+    );
+}
+
+#[test]
+fn balance_on_a_mono_file_warns_that_it_does_nothing() {
+    let dir = TempDir::new("mono");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_mono_tone(&input);
+    write_preset(&preset, EMPTY_PRESET);
+
+    let result = run_with(&[&input, &output, &preset], &["--balance", "0.5"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(stderr(&result).contains("mono"), "{}", stderr(&result));
+    assert_eq!(read_i16(&input), read_i16(&output));
+}
