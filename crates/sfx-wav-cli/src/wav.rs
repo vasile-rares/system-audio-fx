@@ -36,26 +36,32 @@ impl Format {
 pub struct Stats {
     pub spec: WavSpec,
     pub frames: u64,
-    /// Largest absolute sample after the effect, as a fraction of full scale.
+    /// Largest absolute sample after the effects, as a fraction of full scale.
     pub peak: f32,
     /// Samples that did not fit the integer output format and were limited to its range.
     pub clipped: u64,
 }
 
-/// Reads a WAV from `input`, runs it through `effect` and writes the result to `output`
-/// in the same sample format.
+/// Opens `input` as a WAV file (reads its header).
+pub fn open<R: Read>(input: R) -> Result<WavReader<R>> {
+    WavReader::new(input).context("the input is not a valid WAV file")
+}
+
+/// Runs the audio of `reader` through `effects`, one after the other, and writes the result
+/// to `output` in the same sample format.
 pub fn process<R: Read, W: Write + Seek>(
-    input: R,
+    mut reader: WavReader<R>,
     output: W,
-    effect: &mut dyn Effect,
+    effects: &mut [Box<dyn Effect>],
 ) -> Result<Stats> {
-    let mut reader = WavReader::new(input).context("the input is not a valid WAV file")?;
     let spec = reader.spec();
     let format = Format::from_spec(&spec)?;
     let channels = usize::from(spec.channels);
     ensure!(channels > 0, "the input has no channels");
 
-    effect.prepare(StreamConfig::new(spec.sample_rate, channels));
+    for effect in effects.iter_mut() {
+        effect.prepare(StreamConfig::new(spec.sample_rate, channels));
+    }
     let mut writer = WavWriter::new(output, spec).context("cannot start the output WAV")?;
     let mut stats = Stats {
         spec,
@@ -80,7 +86,9 @@ pub fn process<R: Read, W: Write + Seek>(
         );
 
         let mut buf = AudioBuffer::new(&mut block, channels)?;
-        effect.process(&mut buf);
+        for effect in effects.iter_mut() {
+            effect.process(&mut buf);
+        }
 
         stats.frames += (block.len() / channels) as u64;
         write_block(&mut writer, &block, format, &mut stats)?;
@@ -152,7 +160,7 @@ fn quantize(sample: f32, scale: f64, clipped: &mut u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sfx_engine::{EqBand, ParametricEq};
+    use sfx_engine::{EqBand, ParametricEq, Preamp};
     use std::f64::consts::PI;
     use std::io::Cursor;
 
@@ -193,10 +201,15 @@ mod tests {
         out.into_inner()
     }
 
-    fn run(wav: &[u8], effect: &mut dyn Effect) -> (Vec<u8>, Stats) {
+    fn run_chain(wav: &[u8], mut effects: Vec<Box<dyn Effect>>) -> (Vec<u8>, Stats) {
         let mut out = Cursor::new(Vec::new());
-        let stats = process(Cursor::new(wav), &mut out, effect).unwrap();
+        let reader = open(Cursor::new(wav)).unwrap();
+        let stats = process(reader, &mut out, &mut effects).unwrap();
         (out.into_inner(), stats)
+    }
+
+    fn run(wav: &[u8], effect: impl Effect + 'static) -> (Vec<u8>, Stats) {
+        run_chain(wav, vec![Box::new(effect)])
     }
 
     fn read_f32(wav: &[u8]) -> Vec<f32> {
@@ -218,7 +231,7 @@ mod tests {
     #[test]
     fn an_empty_eq_leaves_a_float_file_unchanged() {
         let wav = float_stereo_wav(&sine(1_000, 0.5));
-        let (out, stats) = run(&wav, &mut ParametricEq::new(Vec::new()));
+        let (out, stats) = run(&wav, ParametricEq::new(Vec::new()));
         assert_eq!(read_f32(&out), read_f32(&wav));
         assert_eq!(stats.frames, 1_000);
         assert_eq!(stats.clipped, 0);
@@ -227,8 +240,8 @@ mod tests {
     #[test]
     fn the_eq_changes_the_level() {
         let wav = float_stereo_wav(&sine(48_000, 0.25));
-        let mut eq = ParametricEq::new(vec![EqBand::peaking(1_000.0, 6.0, 1.0)]);
-        let (out, stats) = run(&wav, &mut eq);
+        let eq = ParametricEq::new(vec![EqBand::peaking(1_000.0, 6.0, 1.0)]);
+        let (out, stats) = run(&wav, eq);
 
         let samples = read_f32(&out);
         assert_eq!(samples.len(), 96_000);
@@ -249,10 +262,7 @@ mod tests {
             EqBand::low_shelf(200.0, 4.0),
         ];
 
-        let (out, _) = run(
-            &float_stereo_wav(&mono),
-            &mut ParametricEq::new(bands.clone()),
-        );
+        let (out, _) = run(&float_stereo_wav(&mono), ParametricEq::new(bands.clone()));
         let from_file = read_f32(&out);
 
         let mut whole: Vec<f32> = mono.iter().flat_map(|&s| [s, s]).collect();
@@ -267,7 +277,7 @@ mod tests {
     fn int16_round_trips_exactly_through_a_flat_eq() {
         let samples: Vec<i16> = (-500..500).map(|n| n * 60).collect();
         let wav = int_wav(spec(2, 16, SampleFormat::Int), &samples);
-        let (out, stats) = run(&wav, &mut ParametricEq::new(Vec::new()));
+        let (out, stats) = run(&wav, ParametricEq::new(Vec::new()));
         assert_eq!(read_i16(&out), samples);
         assert_eq!(stats.clipped, 0);
         assert_eq!(stats.spec.bits_per_sample, 16);
@@ -277,7 +287,7 @@ mod tests {
     fn int24_round_trips_exactly_through_a_flat_eq() {
         let samples: Vec<i32> = (-500..500).map(|n| n * 16_000).collect();
         let wav = int_wav(spec(2, 24, SampleFormat::Int), &samples);
-        let (out, _) = run(&wav, &mut ParametricEq::new(Vec::new()));
+        let (out, _) = run(&wav, ParametricEq::new(Vec::new()));
         let back: Vec<i32> = WavReader::new(Cursor::new(out))
             .unwrap()
             .samples::<i32>()
@@ -292,8 +302,8 @@ mod tests {
             .map(|n| (30_000.0 * (2.0 * PI * 1_000.0 * f64::from(n) / 48_000.0).sin()) as i16)
             .collect();
         let wav = int_wav(spec(1, 16, SampleFormat::Int), &loud);
-        let mut eq = ParametricEq::new(vec![EqBand::peaking(1_000.0, 12.0, 1.0)]);
-        let (out, stats) = run(&wav, &mut eq);
+        let eq = ParametricEq::new(vec![EqBand::peaking(1_000.0, 12.0, 1.0)]);
+        let (out, stats) = run(&wav, eq);
 
         assert!(stats.clipped > 0);
         assert!(stats.peak > 1.0);
@@ -304,24 +314,51 @@ mod tests {
     #[test]
     fn unsupported_formats_are_reported_by_name() {
         let wav = int_wav(spec(1, 8, SampleFormat::Int), &[0_i8, 1, 2]);
-        let err = process(
-            Cursor::new(wav),
-            Cursor::new(Vec::new()),
-            &mut ParametricEq::new(Vec::new()),
-        )
-        .unwrap_err();
+        let reader = open(Cursor::new(wav)).unwrap();
+        let err = process(reader, Cursor::new(Vec::new()), &mut []).unwrap_err();
         assert!(err.to_string().contains("8-bit"), "{err}");
     }
 
     #[test]
     fn something_that_is_not_a_wav_is_rejected() {
-        let err = process(
-            Cursor::new(b"definitely not a wav file".to_vec()),
-            Cursor::new(Vec::new()),
-            &mut ParametricEq::new(Vec::new()),
-        )
-        .unwrap_err();
+        let err = open(Cursor::new(b"definitely not a wav file".to_vec()))
+            .err()
+            .unwrap();
         assert!(err.to_string().contains("not a valid WAV"), "{err}");
+    }
+
+    #[test]
+    fn effects_run_in_order_one_after_the_other() {
+        // Preamp -6.02 dB then an empty EQ: every sample is halved.
+        let mono = sine(1_000, 0.8);
+        let (out, _) = run_chain(
+            &float_stereo_wav(&mono),
+            vec![
+                Box::new(Preamp::new(-6.0206)),
+                Box::new(ParametricEq::new(Vec::new())),
+            ],
+        );
+        for (got, original) in read_f32(&out).iter().zip(mono.iter().flat_map(|&s| [s, s])) {
+            assert!((got - original * 0.5).abs() < 1e-4, "{got} vs {original}");
+        }
+    }
+
+    #[test]
+    fn a_preamp_with_headroom_removes_the_clipping() {
+        let loud: Vec<i16> = (0..4_800)
+            .map(|n| (30_000.0 * (2.0 * PI * 1_000.0 * f64::from(n) / 48_000.0).sin()) as i16)
+            .collect();
+        let wav = int_wav(spec(1, 16, SampleFormat::Int), &loud);
+        let bands = vec![EqBand::peaking(1_000.0, 12.0, 1.0)];
+
+        let (_, bare) = run(&wav, ParametricEq::new(bands.clone()));
+        assert!(bare.clipped > 0);
+
+        let eq = ParametricEq::new(bands);
+        let preamp = Preamp::new(eq.headroom_db(48_000.0));
+        let (_, protected) = run_chain(&wav, vec![Box::new(preamp), Box::new(eq)]);
+        assert_eq!(protected.clipped, 0);
+        assert!(protected.peak <= 1.0, "peak {}", protected.peak);
     }
 
     #[test]

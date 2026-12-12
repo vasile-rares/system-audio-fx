@@ -38,11 +38,13 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   `sfx-engine`, the first effect: any number of bands, live frequency/gain/Q, 28 + 25 tests.
   `sfx-wav-cli in.wav out.wav --preset eq.json` works (16/24/32-bit int and 32-bit float,
   streamed; 16 unit + 6 end-to-end tests). A 1 kHz tone through a +6 dB band measured
-  +6.0 dB in the output file. Still to do for M1: **listen to a real file** (the "done
-  when" test), preamp with automatic headroom, gain/balance (these use `SmoothedValue`) and
-  the `criterion` benchmark.
-- **Next:** the owner listens to the EQ on a real song; then preamp/headroom, gain/balance
-  and the benchmark.
+  +6.0 dB in the output file.
+  The owner listened to the exaggerated preset: more bass, as expected, but it **clipped**
+  (5572 and 56642 samples on the two test files). Fixed with `Preamp` and automatic
+  headroom (`ParametricEq::headroom_db`); now 0 clipped samples, `--no-headroom` switches it
+  off. Tests: 41 in `sfx-engine`, 18 + 9 in `sfx-wav-cli`.
+- **Next:** the owner listens again with headroom on; then gain/balance and the `criterion`
+  benchmark, which close M1.
 - **Open questions:** none blocking M1. The UI framework and the licence are decided later
   (see [DECISIONS.md](DECISIONS.md), "Open").
 

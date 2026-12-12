@@ -56,6 +56,10 @@ The preset is a JSON list of bands (`peaking`, `low_shelf`, `high_shelf`, `low_p
 `high_pass`); see [example.json](crates/sfx-wav-cli/presets/example.json). The output keeps
 the input's format (16, 24, 32-bit integer or 32-bit float).
 
+Boosting bands can push the sound above full scale and make it clip, so the tool lowers
+the volume first by the EQ's largest boost ("automatic headroom"). Add `--no-headroom` to
+switch that off and compare.
+
 ## Licence
 
 To be decided before the first public release.

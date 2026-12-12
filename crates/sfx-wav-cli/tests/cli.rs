@@ -58,14 +58,38 @@ const GOOD_PRESET: &str = r#"{ "bands": [
     { "type": "peaking", "freq": 3000, "gain_db": -2, "q": 1.5 }
 ] }"#;
 
+/// A 1 kHz tone at 90 % of full scale, so a +12 dB boost at 1 kHz would clip badly.
+fn write_loud_tone(path: &Path) {
+    let mut writer = WavWriter::create(path, SPEC).unwrap();
+    for n in 0..4_410 {
+        let t = f64::from(n) / 44_100.0;
+        let s = ((2.0 * std::f64::consts::PI * 1_000.0 * t).sin() * 29_500.0) as i16;
+        writer.write_sample(s).unwrap();
+        writer.write_sample(s).unwrap();
+    }
+    writer.finalize().unwrap();
+}
+
+const BOOST_PRESET: &str =
+    r#"{ "bands": [ { "type": "peaking", "freq": 1000, "gain_db": 12, "q": 1 } ] }"#;
+
 fn run(args: &[&Path]) -> Output {
+    run_with(args, &[])
+}
+
+fn run_with(args: &[&Path], extra_flags: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_sfx-wav-cli"));
     command
         .arg(args[0])
         .arg(args[1])
         .arg("--preset")
-        .arg(args[2]);
+        .arg(args[2])
+        .args(extra_flags);
     command.output().unwrap()
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
 fn stderr(output: &Output) -> String {
@@ -173,4 +197,57 @@ fn values_outside_the_ranges_produce_a_warning_but_still_work() {
         stderr(&result)
     );
     assert!(output.exists());
+}
+
+#[test]
+fn headroom_is_on_by_default_and_prevents_clipping() {
+    let dir = TempDir::new("headroom");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_loud_tone(&input);
+    write_preset(&preset, BOOST_PRESET);
+
+    let result = run(&[&input, &output, &preset]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("preamp: -12.0 dB"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(!stderr(&result).contains("clipped"), "{}", stderr(&result));
+}
+
+#[test]
+fn no_headroom_leaves_the_boost_to_clip() {
+    let dir = TempDir::new("noheadroom");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_loud_tone(&input);
+    write_preset(&preset, BOOST_PRESET);
+
+    let result = run_with(&[&input, &output, &preset], &["--no-headroom"]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("preamp: off"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(stderr(&result).contains("clipped"), "{}", stderr(&result));
+}
+
+#[test]
+fn an_eq_that_only_cuts_needs_no_preamp() {
+    let dir = TempDir::new("cutonly");
+    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    write_tone(&input);
+    write_preset(
+        &preset,
+        r#"{ "bands": [ { "type": "peaking", "freq": 1000, "gain_db": -6 } ] }"#,
+    );
+
+    let result = run(&[&input, &output, &preset]);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("preamp: 0.0 dB"),
+        "{}",
+        stdout(&result)
+    );
 }

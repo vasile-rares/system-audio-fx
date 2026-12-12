@@ -95,6 +95,18 @@ decided in M3 (open decision below). Unknown fields and band types are errors, n
 and values outside the EQ's ranges are limited with a warning. Alternative rejected:
 reading the whole file into memory (simpler, but long files would not fit).
 
+### D-15 · Automatic headroom: a separate preamp, sized from the EQ's combined peak
+`Preamp` is its own effect (a smoothed gain in dB). `ParametricEq::headroom_db` finds the
+highest point of the bands' **combined** response curve (DC, Nyquist, each band centre and a
+2048-point log grid) and the tool sets the preamp to minus that. Chose this over "minus the
+largest single band gain": bands in series add up (two +6 dB bands at one frequency give
++12), and a high-pass with Q = 5 rings by about +14 dB with no gain setting at all. Over a
+limiter: a limiter changes the sound and is a separate, later feature (the "protection
+limiter"). Cost: it is the worst case for a full-scale sine at the peak frequency, so
+music is often a few dB quieter than strictly needed. In the CLI the chain is a plain list
+(`Vec<Box<dyn Effect>>`, preamp then EQ); the real effect graph comes in M3. The preamp
+range is -60 to +24 dB, so an EQ boosting more than 60 dB in total is not fully covered.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

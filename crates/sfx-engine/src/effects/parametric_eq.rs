@@ -7,6 +7,9 @@ const FREQ_RANGE: (f32, f32) = (20.0, 20_000.0);
 const GAIN_RANGE: (f32, f32) = (-24.0, 24.0);
 const Q_RANGE: (f32, f32) = (0.1, 10.0);
 const RAMP_MS: f64 = 10.0;
+/// Points of the logarithmic grid used by `peak_gain_db`, from `GRID_START_HZ` to Nyquist.
+const GRID_POINTS: usize = 2048;
+const GRID_START_HZ: f64 = 10.0;
 
 /// The response of one band. Fixed when the band is created; frequency, gain and Q change
 /// live.
@@ -125,6 +128,8 @@ impl EqBand {
 #[derive(Debug)]
 pub struct ParametricEq {
     bands: Vec<EqBand>,
+    /// The starting values, reported as the parameters' defaults.
+    defaults: Vec<EqBand>,
     /// One chain of biquads per channel, one biquad per band.
     channels: Vec<Vec<Biquad>>,
     sample_rate: f64,
@@ -134,12 +139,61 @@ pub struct ParametricEq {
 impl ParametricEq {
     /// Values outside the allowed ranges are limited to them (see `params`).
     pub fn new(bands: Vec<EqBand>) -> Self {
+        let bands: Vec<EqBand> = bands.into_iter().map(EqBand::sanitized).collect();
         Self {
-            bands: bands.into_iter().map(EqBand::sanitized).collect(),
+            defaults: bands.clone(),
+            bands,
             channels: Vec::new(),
             sample_rate: 0.0,
             ramp_samples: 0,
         }
+    }
+
+    /// The highest gain, in dB, that the bands together give to any frequency: the peak of
+    /// their combined response curve at `sample_rate`. Bands in series add up, so two +6 dB
+    /// bands at the same frequency give +12 dB. Returns 0 for a flat or empty EQ.
+    ///
+    /// Not for the audio thread: it evaluates the curve at a few thousand frequencies.
+    pub fn peak_gain_db(&self, sample_rate: f64) -> f64 {
+        if self.bands.is_empty() || !(sample_rate.is_finite() && sample_rate > 0.0) {
+            return 0.0;
+        }
+        let coefficients: Vec<Coefficients> = self
+            .bands
+            .iter()
+            .map(|band| band.coefficients(sample_rate))
+            .collect();
+        let response = |freq: f64| -> f64 {
+            coefficients
+                .iter()
+                .map(|c| c.magnitude_db(freq, sample_rate))
+                .sum()
+        };
+
+        // The curve is checked at DC, at Nyquist, at each band's centre (where a peak is
+        // exact) and on a logarithmic grid in between.
+        let nyquist = sample_rate / 2.0;
+        let grid = (0..GRID_POINTS).map(|i| {
+            let t = i as f64 / (GRID_POINTS - 1) as f64;
+            GRID_START_HZ * (nyquist / GRID_START_HZ).powf(t)
+        });
+        let centres = self.bands.iter().map(|band| f64::from(band.freq_hz));
+        let peak = [0.0, nyquist]
+            .into_iter()
+            .chain(centres)
+            .chain(grid)
+            .map(response)
+            .filter(|db| db.is_finite())
+            .fold(f64::NEG_INFINITY, f64::max);
+        if peak.is_finite() { peak } else { 0.0 }
+    }
+
+    /// The preamp gain, in dB (zero or negative), that keeps a full-scale sine from going
+    /// above full scale after this EQ. Worst case: music rarely sits on the peak
+    /// frequency, so this can be a little more cautious than necessary.
+    pub fn headroom_db(&self, sample_rate: f64) -> f32 {
+        // `0.0 - x` and not `-x`, so that no boost gives +0.0 and not -0.0.
+        (0.0 - self.peak_gain_db(sample_rate).max(0.0)) as f32
     }
 
     fn range(which: usize) -> (f32, f32) {
@@ -170,8 +224,8 @@ impl Effect for ParametricEq {
     }
 
     fn params(&self) -> Vec<ParamInfo> {
-        let mut params = Vec::with_capacity(self.bands.len() * PARAMS_PER_BAND);
-        for (i, band) in self.bands.iter().enumerate() {
+        let mut params = Vec::with_capacity(self.defaults.len() * PARAMS_PER_BAND);
+        for (i, band) in self.defaults.iter().enumerate() {
             let n = i + 1;
             let values = [band.freq_hz, band.gain_db, band.q];
             let names = ["frequency (Hz)", "gain (dB)", "Q"];
@@ -425,6 +479,69 @@ mod tests {
         assert_eq!(params[3].default, 1_000.0);
         assert_eq!(params[4].default, 0.0);
         assert!(params[5].default.is_finite());
+    }
+
+    #[test]
+    fn param_defaults_do_not_follow_set_param() {
+        let mut eq = ParametricEq::new(vec![EqBand::peaking(1_000.0, 3.0, 1.0)]);
+        eq.set_param(1, 9.0);
+        assert_eq!(eq.params()[1].default, 3.0);
+    }
+
+    fn peak(bands: Vec<EqBand>) -> f64 {
+        ParametricEq::new(bands).peak_gain_db(f64::from(SR))
+    }
+
+    #[test]
+    fn peak_gain_of_a_flat_or_empty_eq_is_zero() {
+        assert!(peak(Vec::new()).abs() < 1e-9);
+        assert!(peak(vec![EqBand::peaking(1_000.0, 0.0, 1.0)]).abs() < 1e-6);
+    }
+
+    #[test]
+    fn peak_gain_finds_the_highest_point_of_the_combined_curve() {
+        assert!((peak(vec![EqBand::peaking(1_000.0, 6.0, 1.0)]) - 6.0).abs() < 0.01);
+        assert!((peak(vec![EqBand::low_shelf(100.0, 12.0)]) - 12.0).abs() < 0.01);
+        assert!((peak(vec![EqBand::high_shelf(8_000.0, 5.0)]) - 5.0).abs() < 0.01);
+
+        // Two bands on the same frequency add up; one band alone would say 6.
+        let stacked = peak(vec![
+            EqBand::peaking(1_000.0, 6.0, 1.0),
+            EqBand::peaking(1_000.0, 6.0, 1.0),
+        ]);
+        assert!((stacked - 12.0).abs() < 0.01, "{stacked}");
+
+        // A boost and a cut at the same place cancel.
+        let cancelled = peak(vec![
+            EqBand::peaking(1_000.0, 6.0, 1.0),
+            EqBand::peaking(1_000.0, -6.0, 1.0),
+        ]);
+        assert!(cancelled.abs() < 0.01, "{cancelled}");
+    }
+
+    #[test]
+    fn peak_gain_includes_a_narrow_peak_between_grid_points() {
+        let narrow = peak(vec![EqBand::peaking(1_234.5, 20.0, 10.0)]);
+        assert!((narrow - 20.0).abs() < 0.01, "{narrow}");
+    }
+
+    #[test]
+    fn peak_gain_sees_resonance_that_has_no_gain_setting() {
+        // A high-pass with Q = 5 has no gain parameter but rings by about 20*log10(5) dB.
+        let resonant = peak(vec![EqBand::high_pass(1_000.0, 5.0)]);
+        assert!(resonant > 12.0 && resonant < 15.0, "{resonant}");
+    }
+
+    #[test]
+    fn headroom_is_the_negative_peak_and_never_positive() {
+        let boosted = ParametricEq::new(vec![EqBand::peaking(1_000.0, 6.0, 1.0)]);
+        assert!((boosted.headroom_db(f64::from(SR)) + 6.0).abs() < 0.01);
+
+        let cut_only = ParametricEq::new(vec![EqBand::peaking(1_000.0, -9.0, 1.0)]);
+        assert_eq!(cut_only.headroom_db(f64::from(SR)), 0.0);
+
+        assert_eq!(boosted.headroom_db(0.0), 0.0);
+        assert_eq!(boosted.headroom_db(f64::NAN), 0.0);
     }
 
     #[test]

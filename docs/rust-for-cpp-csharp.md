@@ -208,6 +208,22 @@ or time simply means "no smoothing". Integer to float (`n as f32`) rounds.
 - **`Drop`**: the destructor. `TempDir` in `tests/cli.rs` deletes its folder when it goes out
   of scope, even if the test panics (C++ RAII; C# `IDisposable` + `using`, but automatic).
 
+## A list of different effects, and math on floats (M1)
+
+- `Vec<Box<dyn Effect>>` holds effects of different types in one list (C++:
+  `vector<unique_ptr<IEffect>>`; C#: `List<IEffect>`). A function takes it as a slice,
+  `&mut [Box<dyn Effect>]`, and walks it with `for effect in effects.iter_mut()`.
+- `fn run(wav: &[u8], effect: impl Effect + 'static)` accepts any value of any type that
+  implements `Effect`; `'static` means it holds no borrowed data, which `Box<dyn Effect>`
+  needs. `impl Trait` in an argument is shorthand for a generic `<E: Effect + 'static>`.
+- `f64` is not `Ord` (NaN has no order), so there is no `.max()` on an iterator of floats.
+  Use `.fold(f64::NEG_INFINITY, f64::max)`, and `.filter(|x| x.is_finite())` first.
+  That is how `peak_gain_db` finds the highest point of the curve.
+- Iterators are lazy and chain: `[0.0, nyquist].into_iter().chain(centres).chain(grid)
+  .map(response)` builds no list; each frequency is produced and consumed one at a time.
+- Floats have `-0.0`: `-x` of `0.0` is `-0.0`, which prints as "-0.0". `0.0 - x` gives
+  `+0.0`. The same holds in C++ and C#.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

@@ -12,5 +12,5 @@ mod stream;
 
 pub use buffer::{AudioBuffer, BufferError};
 pub use effect::{Effect, ParamInfo};
-pub use effects::{BandKind, EqBand, ParametricEq};
+pub use effects::{BandKind, EqBand, ParametricEq, Preamp};
 pub use stream::StreamConfig;
