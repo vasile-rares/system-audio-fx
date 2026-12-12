@@ -2,3 +2,13 @@
 //!
 //! Like `sfx-dsp`, it is independent of the APO host so it can run in tests,
 //! in an offline WAV tool, or later in a virtual-device host. Filled in from M1 onwards.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+mod buffer;
+mod effect;
+mod stream;
+
+pub use buffer::{AudioBuffer, BufferError};
+pub use effect::{Effect, ParamInfo};
+pub use stream::StreamConfig;
