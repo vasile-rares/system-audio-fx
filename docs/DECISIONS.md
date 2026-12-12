@@ -51,6 +51,20 @@ slow the APO spike, which is the biggest risk.
 ### D-09 · Free and open source, no commercial goal
 Built by one person for the community. The licence itself is still open (see below).
 
+### D-10 · Audio block = borrowed interleaved `f32` slice
+`AudioBuffer<'a>` wraps the host's `&mut [f32]` (`L R L R ...`) plus a channel count; it owns
+and copies nothing. Chose this over planar buffers (one slice per channel) because the APO
+and WAV files both deliver interleaved data, so there is no conversion on the audio thread.
+Cost: CLAP/VST3 want planar, so their adapters (M8) convert. Revisit if most effects end up
+needing per-channel processing.
+
+### D-11 · Biquads: RBJ cookbook, Direct Form II Transposed, `f64` inside
+Coefficients and filter state are `f64`; samples stay `f32` at the edges. Chose this over
+`f32` state because low-frequency filters (tens of Hz at 48 kHz) lose precision in `f32`,
+and `f64` costs little at EQ sizes. Chose the cookbook formulas over the `biquad` crate to
+learn them and to keep full control of NaN handling and denormals. Invalid parameters give
+an identity filter, never a panic. Revisit if the benchmark (M1) shows the cost matters.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

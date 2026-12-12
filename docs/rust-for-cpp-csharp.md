@@ -87,6 +87,16 @@ enum FilterKind { Peaking { gain_db: f32, q: f32 }, LowShelf { gain_db: f32 }, H
 
 `Option<T>` replaces null: either `Some(value)` or `None`.
 
+`FilterKind` in `sfx-dsp` is exactly this: `Peaking { gain_db, q }` carries its own data,
+and `Coefficients::new` uses `match kind { ... }` with one formula per variant. Add a
+variant and the compiler lists every `match` that now needs a new arm. A `match` arm can
+also return a tuple, `let (b0, b1, b2, a0, a1, a2) = match kind { ... };`, which is
+destructured on the spot (C#: tuple deconstruction).
+
+Other things used there: `const IDENTITY: Self = ...` on a struct is an associated
+constant (like `static constexpr` / `const` in a class); `f64::from(x)` is a lossless
+conversion and `y as f32` a lossy cast, both explicit.
+
 ## Errors: `Result` instead of exceptions (M1)
 
 ```rust
@@ -106,6 +116,32 @@ That is also why clippy warns on `unwrap()` / `expect()`.
 Annotations like `&'a [f32]` tell the compiler how long a reference is valid. Most of the
 time they are inferred. When the compiler asks for one, it is pointing at a real question:
 "which data does this reference come from?"
+
+A struct that holds a reference needs one too. `AudioBuffer<'a>` in `sfx-engine` wraps a
+`&'a mut [f32]` that the host owns: the `'a` says "this buffer cannot outlive the slice it
+borrows". C++ comparison: a class holding a `std::span<float>`, except the compiler rejects
+a buffer that outlives its data (no dangling span). C# has no equivalent: `Span<T>` is a
+`ref struct` with similar limits, but only for stack data.
+
+## Modules, `pub`, `use` (M1)
+
+One file = one module, declared in the parent with `mod name;`. Everything is private by
+default; `pub` exports it. `pub use buffer::AudioBuffer;` in `lib.rs` re-exports a name so
+users write `sfx_engine::AudioBuffer` and don't see the file layout. C++ comparison: a
+header that includes and exposes selected names; C#: namespaces, but with private as the
+default and no `internal` split across projects.
+
+## `derive`, default methods, `Result` as a return type (M1)
+
+- `#[derive(Debug, Clone, PartialEq)]` asks the compiler to generate those trait
+  implementations (C++: `= default` on comparison and copy; C#: what `record` generates).
+- A trait method can have a body, which implementors may keep or replace
+  (`Effect::reset`, `Effect::latency_samples`). Like a C# default interface method.
+- `impl std::error::Error for BufferError {}` makes an enum a proper error type that works
+  with `?`, `Box<dyn Error>` and, later, `anyhow`. Errors are plain enums with data, not
+  exception classes.
+- Tests live in a `#[cfg(test)] mod tests` at the bottom of the same file, so they can see
+  private items. `cargo test` runs them; they are not compiled into the release build.
 
 ## Threads: `Send`, `Sync`, `Arc`, atomics (M3)
 

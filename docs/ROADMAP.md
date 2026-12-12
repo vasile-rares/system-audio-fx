@@ -14,7 +14,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | # | Milestone | Status |
 |---|-----------|--------|
 | M0 | Setup | done |
-| M1 | DSP core, offline | next |
+| M1 | DSP core, offline | in progress |
 | M2 | APO spike (go / no-go) | |
 | M3 | Engine inside the APO | |
 | M4 | Tray service and IPC | |
@@ -29,8 +29,12 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 
 - **Done:** M0 - toolchain, Cargo workspace with `sfx-dsp` and `sfx-engine` (both empty),
   README, docs, CLAUDE.md files.
-- **Next:** M1 - the `Effect` trait and `AudioBuffer` in `sfx-engine`, then the biquad filter
-  in `sfx-dsp`.
+- **In progress:** M1. Written: `Effect` trait, `AudioBuffer`, `StreamConfig`, `ParamInfo` in
+  `sfx-engine`, with 12 unit tests; build, test, clippy and fmt pass.
+  Also written: the biquad filter in `sfx-dsp` (low/high pass, peaking, low/high shelf), 14
+  tests including frequency response against known values.
+- **Next:** parameter smoothing, then the parametric EQ effect that joins `sfx-dsp` and
+  `sfx-engine`.
 - **Open questions:** none blocking M1. The UI framework and the licence are decided later
   (see [DECISIONS.md](DECISIONS.md), "Open").
 

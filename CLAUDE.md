@@ -37,7 +37,11 @@ settled; decide them when the roadmap reaches them, and ask the owner.
 - The owner is new to Rust and knows C++ and C#/Java well. Claude writes the code and
   explains the Rust concepts it uses, comparing them with C++ / C#, briefly and tied to the
   code just written.
-- Chat in Romanian; code, comments and docs in the repo in English.
+- Chat in the language the person starting the conversation writes in; code, comments and
+  docs in the repo stay in English.
+- For planning and open decisions, use the global `grilling` skill (`/grilling`): it
+  interviews the owner in rounds of numbered questions, each with a recommended answer,
+  before design or architecture work starts.
 - Small, working steps that build and pass the checks, over large unfinished changes.
 - Keep [docs/ROADMAP.md](docs/ROADMAP.md) and [.claude/project.md](.claude/project.md) up to
   date when plans change.
