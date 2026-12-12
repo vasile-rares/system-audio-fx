@@ -4,5 +4,7 @@
 //! so it can be tested anywhere. Filled in during milestone M1 (see `docs/ROADMAP.md`).
 
 mod biquad;
+mod smoothing;
 
 pub use biquad::{Biquad, Coefficients, FilterKind};
+pub use smoothing::SmoothedValue;

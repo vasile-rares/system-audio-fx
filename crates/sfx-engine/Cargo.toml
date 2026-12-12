@@ -7,7 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# `sfx-dsp = { path = "../sfx-dsp" }` gets added in M1, once the engine uses it.
+sfx-dsp = { path = "../sfx-dsp" }
 
 [lints]
 workspace = true

@@ -141,6 +141,25 @@ impl Coefficients {
             .iter()
             .all(|c| c.is_finite())
     }
+
+    /// `(to - self) / steps`, coefficient by coefficient: the per-sample change of a ramp.
+    fn step_towards(&self, to: &Self, steps: f64) -> Self {
+        Self {
+            b0: (to.b0 - self.b0) / steps,
+            b1: (to.b1 - self.b1) / steps,
+            b2: (to.b2 - self.b2) / steps,
+            a1: (to.a1 - self.a1) / steps,
+            a2: (to.a2 - self.a2) / steps,
+        }
+    }
+
+    fn add(&mut self, step: &Self) {
+        self.b0 += step.b0;
+        self.b1 += step.b1;
+        self.b2 += step.b2;
+        self.a1 += step.a1;
+        self.a2 += step.a2;
+    }
 }
 
 fn alpha(sin_w0: f64, q: f64) -> f64 {
@@ -156,9 +175,17 @@ fn amplitude(gain_db: f64) -> f64 {
 ///
 /// Coefficients and state are `f64`: low-frequency filters at 48 kHz lose precision in `f32`.
 /// `process_sample` allocates nothing and cannot panic, so it is safe on the audio thread.
+///
+/// A parameter change is applied with [`Biquad::glide_to`]: the coefficients move in a
+/// straight line to the new ones, which costs five additions per sample and no trigonometry.
+/// The stability region of a biquad (`|a2| < 1`, `|a1| < 1 + a2`) is a triangle, so every
+/// point on the line between two stable filters is stable too.
 #[derive(Debug, Clone)]
 pub struct Biquad {
     coeffs: Coefficients,
+    target: Coefficients,
+    step: Coefficients,
+    steps_left: u32,
     z1: f64,
     z2: f64,
 }
@@ -167,16 +194,46 @@ impl Biquad {
     pub fn new(coeffs: Coefficients) -> Self {
         Self {
             coeffs,
+            target: coeffs,
+            step: Coefficients::IDENTITY,
+            steps_left: 0,
             z1: 0.0,
             z2: 0.0,
         }
     }
 
-    /// Swaps the coefficients and keeps the state, so a parameter change does not click.
+    /// Swaps the coefficients at once, cancels any glide and keeps the state.
     pub fn set_coefficients(&mut self, coeffs: Coefficients) {
         self.coeffs = coeffs;
+        self.target = coeffs;
+        self.steps_left = 0;
     }
 
+    /// Moves the coefficients to `target` in a straight line over `ramp_samples` samples,
+    /// starting from where they are now. With 0 samples it is an immediate swap. A target
+    /// that is not finite is ignored.
+    pub fn glide_to(&mut self, target: Coefficients, ramp_samples: u32) {
+        if !target.is_finite() {
+            return;
+        }
+        if ramp_samples == 0 {
+            self.set_coefficients(target);
+            return;
+        }
+        self.step = self.coeffs.step_towards(&target, f64::from(ramp_samples));
+        self.target = target;
+        self.steps_left = ramp_samples;
+    }
+
+    pub fn coefficients(&self) -> &Coefficients {
+        &self.coeffs
+    }
+
+    pub fn is_gliding(&self) -> bool {
+        self.steps_left > 0
+    }
+
+    /// Clears the filter memory. Coefficients and any glide in progress are kept.
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -186,8 +243,21 @@ impl Biquad {
     /// the state is cleared and silence is returned, so one bad sample cannot poison the
     /// filter forever.
     pub fn process_sample(&mut self, input: f32) -> f32 {
+        self.process_sample_f64(f64::from(input)) as f32
+    }
+
+    /// Same as [`Biquad::process_sample`] in `f64`, so a chain of filters does not round to
+    /// `f32` between stages.
+    pub fn process_sample_f64(&mut self, x: f64) -> f64 {
+        if self.steps_left > 0 {
+            self.steps_left -= 1;
+            if self.steps_left == 0 {
+                self.coeffs = self.target;
+            } else {
+                self.coeffs.add(&self.step);
+            }
+        }
         let c = &self.coeffs;
-        let x = f64::from(input);
         let y = c.b0 * x + self.z1;
         let z1 = c.b1 * x - c.a1 * y + self.z2;
         let z2 = c.b2 * x - c.a2 * y;
@@ -204,7 +274,7 @@ impl Biquad {
             self.z1 = z1;
             self.z2 = z2;
         }
-        y as f32
+        y
     }
 
     /// Filters a block of one channel in place.
@@ -441,5 +511,93 @@ mod tests {
         assert_eq!((filter.z1, filter.z2), (z1, z2));
         filter.reset();
         assert_eq!((filter.z1, filter.z2), (0.0, 0.0));
+    }
+
+    fn peaking(gain_db: f64, freq: f64) -> Coefficients {
+        coeffs(FilterKind::Peaking { gain_db, q: 1.0 }, freq)
+    }
+
+    #[test]
+    fn glide_is_linear_and_ends_exactly_on_the_target() {
+        let from = peaking(0.0, 1_000.0);
+        let to = peaking(12.0, 1_000.0);
+        let mut filter = Biquad::new(from);
+        filter.glide_to(to, 100);
+        assert!(filter.is_gliding());
+
+        for _ in 0..50 {
+            filter.process_sample(0.0);
+        }
+        let mid = filter.coefficients();
+        assert_close(mid.b0, (from.b0 + to.b0) / 2.0, 1e-12);
+        assert_close(mid.a2, (from.a2 + to.a2) / 2.0, 1e-12);
+
+        for _ in 0..50 {
+            filter.process_sample(0.0);
+        }
+        assert!(!filter.is_gliding());
+        assert_eq!(filter.coefficients(), &to);
+    }
+
+    #[test]
+    fn every_step_of_a_glide_between_stable_filters_is_stable() {
+        let extremes = [
+            peaking(-24.0, 20.0),
+            peaking(24.0, 20.0),
+            peaking(24.0, 20_000.0),
+            coeffs(FilterKind::LowPass { q: 20.0 }, 30.0),
+            coeffs(FilterKind::HighPass { q: 20.0 }, 20_000.0),
+        ];
+        for from in extremes {
+            for to in extremes {
+                let mut filter = Biquad::new(from);
+                filter.glide_to(to, 480);
+                for _ in 0..480 {
+                    filter.process_sample(0.1);
+                    let c = filter.coefficients();
+                    assert!(c.a2.abs() < 1.0, "a2 = {}", c.a2);
+                    assert!(c.a1.abs() < 1.0 + c.a2, "a1 = {}, a2 = {}", c.a1, c.a2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn glide_retargeted_midway_starts_from_the_current_coefficients() {
+        let mut filter = Biquad::new(peaking(0.0, 1_000.0));
+        filter.glide_to(peaking(12.0, 1_000.0), 100);
+        for _ in 0..40 {
+            filter.process_sample(0.0);
+        }
+        let before = *filter.coefficients();
+        filter.glide_to(peaking(0.0, 1_000.0), 100);
+        filter.process_sample(0.0);
+        assert_close(filter.coefficients().b0, before.b0, 0.01);
+    }
+
+    #[test]
+    fn glide_with_zero_samples_is_immediate_and_set_coefficients_cancels_it() {
+        let to = peaking(6.0, 500.0);
+        let mut filter = Biquad::new(Coefficients::IDENTITY);
+        filter.glide_to(to, 0);
+        assert_eq!(filter.coefficients(), &to);
+
+        filter.glide_to(peaking(-6.0, 500.0), 100);
+        filter.set_coefficients(to);
+        assert!(!filter.is_gliding());
+        filter.process_sample(0.0);
+        assert_eq!(filter.coefficients(), &to);
+    }
+
+    #[test]
+    fn glide_ignores_a_non_finite_target() {
+        let mut filter = Biquad::new(Coefficients::IDENTITY);
+        let broken = Coefficients {
+            b0: f64::NAN,
+            ..Coefficients::IDENTITY
+        };
+        filter.glide_to(broken, 100);
+        assert!(!filter.is_gliding());
+        assert_eq!(filter.coefficients(), &Coefficients::IDENTITY);
     }
 }

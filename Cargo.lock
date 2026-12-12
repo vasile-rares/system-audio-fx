@@ -9,3 +9,6 @@ version = "0.1.0"
 [[package]]
 name = "sfx-engine"
 version = "0.1.0"
+dependencies = [
+ "sfx-dsp",
+]
