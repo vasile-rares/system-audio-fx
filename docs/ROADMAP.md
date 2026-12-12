@@ -33,8 +33,11 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   `sfx-engine`, with 12 unit tests; build, test, clippy and fmt pass.
   Also written: the biquad filter in `sfx-dsp` (low/high pass, peaking, low/high shelf), 14
   tests including frequency response against known values.
-- **Next:** parameter smoothing, then the parametric EQ effect that joins `sfx-dsp` and
-  `sfx-engine`.
+  Parameter smoothing too (`SmoothedValue`, linear ramp), 9 more tests.
+  `Biquad::glide_to` (coefficients move in a line over 10 ms) and `ParametricEq` in
+  `sfx-engine`, the first effect: any number of bands, live frequency/gain/Q, 28 + 25 tests.
+- **Next:** preamp with automatic headroom and gain/balance (these use `SmoothedValue`),
+  then the `sfx-wav-cli` tool and the benchmark.
 - **Open questions:** none blocking M1. The UI framework and the licence are decided later
   (see [DECISIONS.md](DECISIONS.md), "Open").
 

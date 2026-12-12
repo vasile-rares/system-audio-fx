@@ -164,6 +164,28 @@ crate generates Rust bindings for COM interfaces, similar to C++/WinRT.
 `#[repr(C)]` gives a struct C layout, needed for shared memory between processes.
 Without it, Rust may reorder fields.
 
+## Numeric casts with `as` (M1)
+
+`as` between numeric types never panics. Float to integer **saturates**: `-5.0 as u32` is
+`0`, `f64::NAN as u32` is `0`, and too-large values stop at the maximum. In C++ the same
+casts are undefined behaviour for out-of-range values; in C# they are unchecked and give
+platform-specific results. `SmoothedValue::set_ramp_time` relies on this: a bad sample rate
+or time simply means "no smoothing". Integer to float (`n as f32`) rounds.
+
+## No indexing on the audio thread: `get`, `let ... else`, `zip` (M1)
+
+`v[i]` panics when `i` is out of range, and a panic on the audio thread is not allowed. So
+`ParametricEq` never indexes with a number it did not check:
+
+- `v.get_mut(i)` returns `Option<&mut T>` (C++: `at()` without the exception; C#: a safe
+  `TryGet`). `let Some(band) = self.bands.get_mut(i) else { return; };` unwraps it or leaves
+  the function: no nesting, no `unwrap`.
+- `frame.iter_mut().zip(self.channels.iter_mut())` walks two sequences in step and stops at
+  the shorter one, so there is no index to get wrong.
+- `vec![chain; n]` builds `n` copies by calling `Clone` (one filter chain per channel).
+- A struct holding `Vec<Vec<Biquad>>` owns everything inside it; dropping the EQ frees it all,
+  and `Send` is inferred because every part is `Send`.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

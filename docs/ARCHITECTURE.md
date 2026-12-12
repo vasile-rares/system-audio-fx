@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M1, step 2 (biquad filter in `sfx-dsp`). No effect uses it yet.
+Last updated: M1, step 4 (the parametric EQ, first real effect, in `sfx-engine`).
 
 ## Big picture
 
@@ -47,8 +47,8 @@ Dependencies point downwards: a crate only knows the ones below it.
 
 | Crate | Purpose | Status |
 |-------|---------|--------|
-| [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind` exist (M1); smoothing planned |
-| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo` exist (M1); graph and config planned |
+| [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind`, `SmoothedValue` exist (M1) |
+| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq` exist (M1); depends on `sfx-dsp`; graph and config planned |
 | `sfx-wav-cli` | process WAV files with a preset, offline | planned (M1) |
 | `sfx-apo` | the APO: COM glue and panic boundary | planned (M2) |
 | `sfx-ipc` | shared memory layout, pipe protocol | planned (M4) |

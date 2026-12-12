@@ -65,6 +65,25 @@ and `f64` costs little at EQ sizes. Chose the cookbook formulas over the `biquad
 learn them and to keep full control of NaN handling and denormals. Invalid parameters give
 an identity filter, never a panic. Revisit if the benchmark (M1) shows the cost matters.
 
+### D-12 · Parameter smoothing: fixed-length linear ramp
+`SmoothedValue` glides to a new target along a straight line over a set time (about 10 ms)
+and ends exactly on it. Chose this over a one-pole exponential smoother: that one never
+reaches the target and its tail decays toward denormals, while a ramp has a known length
+and nothing left to clean up. Cost: a retarget restarts the full ramp length from the
+current value. Used for plain values such as gain; the EQ does it differently (D-13).
+
+### D-13 · EQ: glide the biquad coefficients, not the parameters
+When a band parameter changes, the new coefficients are computed once and the `Biquad`
+moves its five coefficients in a straight line to them over 10 ms (additions only per
+sample). Chose this over smoothing frequency, gain and Q and recomputing coefficients every
+few samples, which puts `sin`, `cos` and `powf` on the audio thread. Linear interpolation is
+safe: the stability region of a biquad is a triangle (convex), so every point between two
+stable filters is stable; a test checks this on extreme pairs. Cost: the filter in between
+is not exactly "peaking at an in-between gain", which is inaudible in 10 ms. Open: `set_param`
+still does the trigonometry; until M3 routes changes through a non-audio thread it must not
+be called from the audio thread. Also: `ParametricEq` bands have a fixed type (peaking,
+shelf, pass) and live frequency, gain and Q; gain is ignored on low/high-pass bands.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.
