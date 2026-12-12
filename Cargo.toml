@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "crates/sfx-dsp",
     "crates/sfx-engine",
+    "crates/sfx-apo",
     "crates/sfx-wav-cli",
 ]
 

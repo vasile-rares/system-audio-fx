@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: end of M1 (benchmark added). Everything below marked "exists" is in `crates/`.
+Last updated: M2 step 1 (`sfx-apo` `processor`). Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -50,7 +50,7 @@ Dependencies point downwards: a crate only knows the ones below it.
 | [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind`, `SmoothedValue` exist (M1) |
 | [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); depends on `sfx-dsp`; graph and config planned |
 | [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with a JSON EQ preset, offline | exists (M1); binary + library, uses `sfx-engine`; runs preamp, EQ, balance |
-| `sfx-apo` | the APO: COM glue and panic boundary | planned (M2) |
+| [sfx-apo](../crates/sfx-apo/) | the APO: COM glue and panic boundary | M2 in progress: `processor` exists (safe: format check, `Preamp`, panic caught, sticky bypass); `com` and `dll` planned; depends on `sfx-engine` |
 | `sfx-ipc` | shared memory layout, pipe protocol | planned (M4) |
 | `sfx-tray` | tray service | planned (M4) |
 | `sfx-install-service` | SYSTEM service | planned (M5) |
@@ -104,5 +104,6 @@ costs the same as sound, so the "close to zero CPU during silence" target is not
 
 ## Not decided yet
 
-UI framework, config file format details, how external plugins are isolated, licence. See the
+UI framework, config file format details, how external plugins are isolated, licence. The APO
+implementation is decided (D-18). See the
 "Open" list in [DECISIONS.md](DECISIONS.md).

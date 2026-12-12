@@ -128,6 +128,48 @@ measured cost is in [ARCHITECTURE.md](ARCHITECTURE.md). One result changes how D
 recomputing coefficients on the audio thread would have been affordable too; D-13 stands
 because it keeps the audio thread's work predictable, not because it saves CPU.
 
+### D-18 · APO written directly with the `windows` crate, not `tympan-apo`
+The APO's COM interfaces (`IAudioProcessingObject`, `...RT`, `...Configuration`,
+`IAudioSystemEffects`) are implemented by hand with `windows` + `#[implement]`. Rejected
+`tympan-apo`: one release (0.1.0, May 2026), 72 downloads, one author, and it would sit inside
+`audiodg.exe` where a bug stops all audio (D-03). Writing it directly also teaches what each
+method does. Cost: about 300-400 lines of `unsafe` glue that a framework would hide.
+Revisit only if the direct approach blocks M2; `tympan-apo` stays as reading material.
+
+### D-19 · M2 test setup: EFX slot, "Headphones" endpoint, script registration
+The spike registers as the **EFX** (post-mix) APO, one instance per device, which matches
+"system-wide"; SFX is the fallback if EFX does not load. Test device: the "Headphones" endpoint
+(only Microsoft's own effect); "Speakers" is avoided (Dolby, Elevoc and probably Equalizer APO
+share it) and Equalizer APO stays installed. Registration is a PowerShell script in `scripts/`
+that backs up every value it changes to disk first, plus an undo script; it is rewritten in
+Rust inside the install service in M5. The DLL is copied by the script to
+`C:\Program Files\system-audio-fx\` (LocalService must read it, and `audiodg` locks it while
+loaded, so the script stops `audiosrv` first). Signing: try the unsigned DLL first (HVCI and
+Secure Boot are off on the dev machine); test-signing only if `audiodg` refuses it.
+Rejected: a Rust registration tool now (more code than a go/no-go spike needs).
+
+### D-20 · M2 "go / no-go": the bar and the fallback
+Go: a gain set in code is audible on the test device, a deliberate panic never takes the audio
+engine down, and the APO survives a restart of `audiosrv` - on the dev machine, test-signing
+allowed. A real code-signing certificate is a risk noted for the release milestone, not a
+reason for no-go. On no-go we stop and run `/grilling` again; no plan B is chosen in advance
+(D-01 already rejected the virtual device once). Rejected: "go only without test-signing",
+which would block the project on something a certificate solves.
+
+### D-21 · `sfx-apo`: safe `processor`, thin unsafe `com`, `dll` exports; panics stop at the boundary
+The crate has three modules: `processor` (safe, holds the effect, the format check and the
+panic-to-bypass state, tested with `cargo test` without Windows), `com` (the unsafe
+interface glue) and `dll` (`DllGetClassObject` and friends). `Processor` wraps `process` and
+`prepare` in `catch_unwind`; the first panic sets a sticky atomic flag and every later block
+passes through unchanged until the APO instance is recreated. Accepted formats: float32
+interleaved, any sample rate, 1-8 channels; anything else means bypass, never an error that
+stops audio. The spike's effect is `Preamp` at a fixed -12 dB (proves `sfx-engine` runs inside
+the DLL; -12 dB is clearly audible and cannot clip). A deliberate panic is triggered only by
+the Cargo feature `fault-injection`, off by default, so test code never ships. Logging from
+`audiodg.exe` is `OutputDebugStringW` from lifecycle methods only, never from `APOProcess`;
+file logging waits for the ProgramData permissions in M3. Known gap: the block in which a panic
+happens is left half processed; NaN and clipping detection are M3.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.
@@ -135,7 +177,6 @@ Decided when the roadmap reaches them; ask the owner first.
 - **UI framework:** GPUI, Tauri or Slint. Prototype the EQ curve in each (M6).
 - **Licence:** GPL-3.0, MIT or other. Before the first public release; until then GPL code
   is read-only reference.
-- **APO implementation:** `tympan-apo` or direct COM with the `windows` crate (M2).
 - **External plugins:** in the engine with a watchdog, or in a separate process (M8).
 - **Config format:** own format vs Equalizer APO import (M3).
 - **Noise suppression:** RNNoise vs DeepFilterNet (M9).

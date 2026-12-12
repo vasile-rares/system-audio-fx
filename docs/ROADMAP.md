@@ -15,7 +15,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 |---|-----------|--------|
 | M0 | Setup | done |
 | M1 | DSP core, offline | done |
-| M2 | APO spike (go / no-go) | next |
+| M2 | APO spike (go / no-go) | in progress (step 1 of 4) |
 | M3 | Engine inside the APO | |
 | M4 | Tray service and IPC | |
 | M5 | Install service | |
@@ -38,10 +38,18 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   - Cost (`cargo bench -p sfx-engine`, Ryzen 7 7840HS): a 10-band stereo EQ takes 20 us per
     10 ms block, 0.2 % of one core (target 1-2 %); see "Measured cost" in
     [ARCHITECTURE.md](ARCHITECTURE.md).
-- **Next:** M2, the APO spike: can Windows 11 load our own DLL in `audiodg.exe`? Before
-  starting, decide `tympan-apo` vs direct COM with the `windows` crate (use `/grilling`).
-- **Open questions:** the APO implementation (blocks M2, see [DECISIONS.md](DECISIONS.md),
-  "Open"). The UI framework, the licence and the config format are decided later.
+- **In progress:** M2, the APO spike: can Windows 11 load our own DLL in `audiodg.exe`?
+  Decided with `/grilling` (D-18 to D-21): direct COM with the `windows` crate, EFX slot, test
+  device "Headphones", script registration with backup and undo. Steps, each building and
+  passing the checks:
+  1. `sfx-apo` `processor`: safe, tested logic (format check, `Preamp` -12 dB, panic caught,
+     sticky bypass) - **done**, 12 tests.
+  2. `com` and `dll`: the COM interfaces and DLL exports, tried from a local test executable
+     with `CoCreateInstance`, without touching the registry.
+  3. Registration script and undo in `scripts/`; the APO loads in `audiodg.exe` and the gain
+     is audible; restart of `audiosrv`.
+  4. Panic test with the `fault-injection` feature.
+- **Open questions:** the UI framework, the licence and the config format are decided later.
 - **Known gap from M1:** silence still costs as much as sound (no skip yet); planned in M3.
 
 Updated at the end of every task, together with [ARCHITECTURE.md](ARCHITECTURE.md) and

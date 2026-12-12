@@ -421,6 +421,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "sfx-apo"
+version = "0.1.0"
+dependencies = [
+ "sfx-engine",
+]
+
+[[package]]
 name = "sfx-dsp"
 version = "0.1.0"
 

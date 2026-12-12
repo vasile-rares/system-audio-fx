@@ -159,6 +159,26 @@ checks off; it marks the places where *you* guarantee the rules. The goal is to 
 thin layer (the APO crate) and expose safe functions to the rest of the code. The `windows`
 crate generates Rust bindings for COM interfaces, similar to C++/WinRT.
 
+### Panics, `catch_unwind` and `cdylib` (M2)
+
+- A **panic** is Rust's unrecoverable error (a failed `assert!`, an index out of range, an
+  `unwrap` on `None`). By default it *unwinds* the stack like a C++ exception, running `Drop`
+  on the way. Unlike C#, you do not catch it in normal code: errors are `Result`.
+- `std::panic::catch_unwind(|| ...)` is the one place a panic is stopped; it returns `Err` if
+  the closure panicked. It is the `try { } catch (...) { }` of the COM boundary: a panic that
+  escapes into a C/COM caller aborts the whole process (here `audiodg.exe`, so all system
+  audio), so every method Windows calls must wrap its work in it. `AssertUnwindSafe` tells
+  the compiler "I know the data may be half-updated after a panic, and I handle that": here
+  the answer is a sticky bypass flag.
+- `AtomicBool` is a `std::atomic<bool>`: `load` and `store` with an `Ordering`. `Relaxed`
+  is enough for a flag that guards nothing else.
+- `Box<dyn Effect>` is a heap pointer to any type implementing the trait (a `unique_ptr` to
+  an abstract base, or a C# interface reference). It is created once; calls through it are
+  virtual calls and allocate nothing.
+- `crate-type = ["cdylib", "rlib"]`: `cdylib` is a C-style DLL (only `extern "system"` /
+  `#[unsafe(no_mangle)]` items are exported); `rlib` is the normal Rust library that tests and
+  other crates link. A crate can build both.
+
 ## Memory layout (M4)
 
 `#[repr(C)]` gives a struct C layout, needed for shared memory between processes.

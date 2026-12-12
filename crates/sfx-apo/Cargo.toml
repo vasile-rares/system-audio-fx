@@ -1,0 +1,22 @@
+[package]
+name = "sfx-apo"
+description = "The Audio Processing Object: COM glue that runs the engine inside audiodg.exe."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# cdylib is the DLL Windows loads; rlib lets tests and other crates link the same code.
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Test-only: makes the APO panic on demand to check that audio survives it (M2 step 4).
+# Never enabled in a build that is installed for real use.
+fault-injection = []
+
+[dependencies]
+sfx-engine = { path = "../sfx-engine" }
+
+[lints]
+workspace = true
