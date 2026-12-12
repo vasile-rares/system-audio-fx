@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "crates/sfx-dsp",
     "crates/sfx-engine",
+    "crates/sfx-wav-cli",
 ]
 
 # Shared metadata that member crates inherit with `field.workspace = true`.

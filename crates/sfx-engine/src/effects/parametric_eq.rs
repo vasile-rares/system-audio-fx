@@ -78,6 +78,24 @@ impl EqBand {
         }
     }
 
+    /// Limits every value to its allowed range, as `set_param` does. A value that is not a
+    /// number falls back to 1 kHz, 0 dB or a Butterworth Q.
+    fn sanitized(self) -> Self {
+        let limit = |value: f32, (min, max): (f32, f32), fallback: f32| {
+            if value.is_finite() {
+                value.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            freq_hz: limit(self.freq_hz, FREQ_RANGE, 1_000.0),
+            gain_db: limit(self.gain_db, GAIN_RANGE, 0.0),
+            q: limit(self.q, Q_RANGE, Self::BUTTERWORTH_Q),
+            ..self
+        }
+    }
+
     fn coefficients(&self, sample_rate: f64) -> Coefficients {
         let gain_db = f64::from(self.gain_db);
         let q = f64::from(self.q);
@@ -114,9 +132,10 @@ pub struct ParametricEq {
 }
 
 impl ParametricEq {
+    /// Values outside the allowed ranges are limited to them (see `params`).
     pub fn new(bands: Vec<EqBand>) -> Self {
         Self {
-            bands,
+            bands: bands.into_iter().map(EqBand::sanitized).collect(),
             channels: Vec::new(),
             sample_rate: 0.0,
             ramp_samples: 0,
@@ -391,6 +410,21 @@ mod tests {
         assert_eq!(params[4].default, -4.0);
         assert_eq!(params[5].default, 2.0);
         assert_eq!((params[4].min, params[4].max), GAIN_RANGE);
+    }
+
+    #[test]
+    fn new_limits_starting_values_to_the_allowed_ranges() {
+        let eq = ParametricEq::new(vec![
+            EqBand::peaking(5.0, 60.0, 100.0),
+            EqBand::peaking(f32::NAN, f32::INFINITY, f32::NAN),
+        ]);
+        let params = eq.params();
+        assert_eq!(params[0].default, FREQ_RANGE.0);
+        assert_eq!(params[1].default, GAIN_RANGE.1);
+        assert_eq!(params[2].default, Q_RANGE.1);
+        assert_eq!(params[3].default, 1_000.0);
+        assert_eq!(params[4].default, 0.0);
+        assert!(params[5].default.is_finite());
     }
 
     #[test]

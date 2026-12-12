@@ -1,0 +1,6 @@
+{
+  "bands": [
+    { "type": "low_shelf", "freq": 150, "gain_db": 12 },
+    { "type": "high_shelf", "freq": 6000, "gain_db": -12 }
+  ]
+}
