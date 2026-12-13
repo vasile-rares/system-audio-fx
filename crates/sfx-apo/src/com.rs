@@ -6,9 +6,8 @@ use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
-use sfx_engine::Preamp;
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HANDLE};
 use windows::Win32::Media::Audio::Apo::{
     APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APO_FLAG,
@@ -22,10 +21,14 @@ use windows::Win32::Media::Audio::Apo::{
     IAudioSystemEffects3, IAudioSystemEffects3_Impl, UNCOMPRESSEDAUDIOFORMAT,
 };
 use windows::Win32::System::Com::CoTaskMemAlloc;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::core::{GUID, Interface, Ref, Result, implement};
 
-use crate::log;
+use crate::engine::EngineEffect;
+use crate::fpu::DenormalGuard;
 use crate::processor::{Format, Processor};
+use crate::timing::Timing;
+use crate::{log, paths};
 
 /// Identifies our APO; the registration script writes the same value into the registry.
 pub const CLSID_SFX_APO: GUID = GUID::from_u128(0xc2f56748_6e41_4ea0_be72_fb8c8ce9a401);
@@ -40,9 +43,6 @@ pub const REGISTRATION_FLAGS: APO_FLAG = APO_FLAG(
         | APO_FLAG_FRAMESPERSECOND_MUST_MATCH.0
         | APO_FLAG_BITSPERSAMPLE_MUST_MATCH.0,
 );
-
-/// Fixed gain of the M2 spike; the real config arrives in M3.
-const SPIKE_GAIN_DB: f32 = -12.0;
 
 /// Number of live `Apo` objects, for `DllCanUnloadNow`.
 pub(crate) static LIVE_OBJECTS: AtomicUsize = AtomicUsize::new(0);
@@ -99,6 +99,11 @@ pub(crate) struct Apo {
     latency_100ns: AtomicI64,
     /// Blocks seen by `APOProcess`; logged when the APO is unlocked or destroyed.
     blocks: AtomicU64,
+    /// How long the processed blocks took; summarised in the log when the APO is unlocked.
+    timing: Timing,
+    /// Set in `LockForProcess`, used for the timing summary.
+    ticks_per_second: AtomicU64,
+    sample_rate: AtomicU32,
 }
 
 impl Apo {
@@ -107,12 +112,15 @@ impl Apo {
         log::debug("APO created");
         Self {
             state: SharedCell(UnsafeCell::new(State {
-                processor: Processor::new(Box::new(Preamp::new(SPIKE_GAIN_DB))),
+                processor: Processor::new(Box::new(EngineEffect::new(paths::config_path()))),
                 channels: 0,
                 max_frames: 0,
             })),
             latency_100ns: AtomicI64::new(0),
             blocks: AtomicU64::new(0),
+            timing: Timing::default(),
+            ticks_per_second: AtomicU64::new(0),
+            sample_rate: AtomicU32::new(0),
         }
     }
 }
@@ -131,6 +139,21 @@ impl Drop for Apo {
             self.blocks.load(Ordering::Relaxed)
         ));
     }
+}
+
+/// The performance counter, in ticks (`ticks_per_second` of them in a second).
+fn now_ticks() -> u64 {
+    let mut ticks = 0_i64;
+    // SAFETY: `ticks` is a valid out-pointer for the duration of the call.
+    let _ = unsafe { QueryPerformanceCounter(&mut ticks) };
+    u64::try_from(ticks).unwrap_or(0)
+}
+
+fn ticks_per_second() -> u64 {
+    let mut frequency = 0_i64;
+    // SAFETY: `frequency` is a valid out-pointer for the duration of the call.
+    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    u64::try_from(frequency).unwrap_or(0)
 }
 
 /// Reads the sample format out of Windows' format object.
@@ -301,6 +324,10 @@ impl IAudioProcessingObjectConfiguration_Impl for Apo_Impl {
             let frames = state.processor.latency_frames() as i64;
             let latency = frames * 10_000_000 / i64::from(input_format.sample_rate.max(1));
             self.latency_100ns.store(latency, Ordering::Relaxed);
+            self.ticks_per_second
+                .store(ticks_per_second(), Ordering::Relaxed);
+            self.sample_rate
+                .store(input_format.sample_rate, Ordering::Relaxed);
 
             log::debug(&format!(
                 "LockForProcess: {} Hz, {} ch, float32={}, mode={mode:?}",
@@ -312,11 +339,21 @@ impl IAudioProcessingObjectConfiguration_Impl for Apo_Impl {
 
     fn UnlockForProcess(&self) -> Result<()> {
         // SAFETY: Windows does not call APOProcess while unlocking.
-        let mode = unsafe { (*self.state.get()).processor.mode() };
+        let processor = unsafe { &mut (*self.state.get()).processor };
         log::debug(&format!(
-            "UnlockForProcess after {} blocks, processor mode {mode:?}",
-            self.blocks.load(Ordering::Relaxed)
+            "UnlockForProcess after {} blocks, processor mode {:?}",
+            self.blocks.load(Ordering::Relaxed),
+            processor.mode()
         ));
+        log::info(&format!(
+            "timing: {}",
+            self.timing.take_summary(
+                self.ticks_per_second.load(Ordering::Relaxed),
+                self.sample_rate.load(Ordering::Relaxed)
+            )
+        ));
+        // Stops the config watcher thread and logs what the runner did.
+        processor.release();
         Ok(())
     }
 }
@@ -404,7 +441,14 @@ impl Apo_Impl {
         }
         // SAFETY: as above; the output buffer is ours to modify for this call.
         let block = unsafe { slice::from_raw_parts_mut(dst, samples) };
-        state.processor.process(block);
+
+        let started = now_ticks();
+        {
+            let _flush_denormals = DenormalGuard::new();
+            state.processor.process(block);
+        }
+        self.timing
+            .record(now_ticks().saturating_sub(started), frames as u64);
     }
 }
 

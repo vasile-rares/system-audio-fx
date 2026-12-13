@@ -347,6 +347,31 @@ channels of a surround frame.
 - **NaN and comparisons.** `!(x <= limit)` is true for NaN, which is why it was written that
   way, but clippy dislikes it; `x.is_finite() && x.abs() <= limit` says the same in words.
 
+## A background thread inside a DLL (M3)
+
+- **`thread::Builder::new().name(..).spawn(move || { .. })`** starts a thread; `move` gives the
+  closure ownership of what it uses (the file reloader and the queue end), so nothing is shared
+  and no lock is needed. It returns `io::Result<JoinHandle>` because the OS can refuse
+  (C#: `new Thread(..).Start()`, but you see the failure; C++: `std::thread` throws).
+- **A channel as sleep and stop signal.** `wake.recv_timeout(500 ms)` returns `Err(Timeout)`
+  after the time (look at the file) or `Err(Disconnected)` the moment the other end is
+  dropped (stop). The owner just drops the `Sender`; no flag and no `Sleep` that cannot be
+  interrupted (C#: `CancellationToken.WaitHandle.WaitOne(timeout)`).
+- **`Drop` that joins the thread.** `impl Drop for Watcher` drops the sender and then
+  `join()`s, so the thread is gone before the APO (and the DLL it lives in) can go; a thread
+  running code of an unloaded DLL would crash `audiodg.exe`. The same destructor runs when a
+  test fails, which keeps the tests from leaking threads. `Option::take()` is how `drop` moves
+  the sender and the handle out of `&mut self`.
+- **`OnceLock<PathBuf>`** is a value that is set at most once, from any thread, and then read
+  freely (C#: `Lazy<T>`; C++: `std::call_once` plus a static). `use_config_file` sets it,
+  `config_path` reads it, and the second `set` simply fails.
+- **`asm!`** is inline assembly (`stmxcsr [ptr]`), always inside `unsafe`; the options
+  `nostack, preserves_flags` promise what the instruction does not touch. It is the stable way
+  to reach a register the language has no name for; elsewhere the same function is compiled out
+  with `#[cfg(target_arch = "x86_64")]`.
+- **`if let ... && condition`** (let chains, edition 2024) joins a pattern match and a test in one
+  `if`, which is what clippy asks for instead of two nested ones.
+
 ## Benchmarks (M1)
 
 - A file in `benches/` is a program of its own. `[[bench]] name = "effects"` with

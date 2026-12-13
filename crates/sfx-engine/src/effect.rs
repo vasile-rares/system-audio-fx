@@ -41,6 +41,10 @@ pub trait Effect: Send {
     /// Clears internal state (filter memory, delay lines) without changing parameters.
     fn reset(&mut self) {}
 
+    /// Called when the stream stops. The effect may free what only streaming needs (threads,
+    /// big buffers); `prepare` is called again before anything is processed.
+    fn release(&mut self) {}
+
     fn params(&self) -> Vec<ParamInfo>;
 
     /// Sets parameter `index`. Out-of-range values are clamped, unknown indexes ignored.

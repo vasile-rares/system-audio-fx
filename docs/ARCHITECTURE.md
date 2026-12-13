@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M3 step 2 (`Runner` in `sfx-engine`: graph swap, crossfade, bypass, silence skip). Everything below marked "exists" is in `crates/`.
+Last updated: M3 step 3 (the APO reads the config file and runs the `Runner`). Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -22,13 +22,14 @@ Last updated: M3 step 2 (`Runner` in `sfx-engine`: graph swap, crossfade, bypass
 ```
 
 Until the install service exists (M5), PowerShell scripts in [scripts/](../scripts/) do its job
-by hand for one endpoint: register, undo and check the APO (D-23).
+by hand for one endpoint: register, undo and check the APO (D-23). `register-apo.ps1` also
+creates the config folder (LOCAL SERVICE reads, Users write, D-35) but never `config.json`.
 
 Four processes, each with one job (design principle 4):
 
 | Component | Job | Runs as | Status |
 |-----------|-----|---------|--------|
-| APO engine | processes audio through the effect graph | DLL in `audiodg.exe`, LocalService | planned (M2-M3) |
+| APO engine | processes audio through the effect graph | DLL in `audiodg.exe`, LocalService | loads, runs and reloads `config.json` (M3 step 3); not yet tested in `audiodg` with the new engine (M3 step 4) |
 | Tray service | presets, rules, hotkeys, plugins, AI, MCP | user process | planned (M4) |
 | Install service | registers and repairs the APO | Windows service, SYSTEM | planned (M5) |
 | Interface | chain editor, EQ curve, spectrum, meters | separate user process | planned (M6) |
@@ -53,7 +54,7 @@ Dependencies point downwards: a crate only knows the ones below it.
 | [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind`, `SmoothedValue` exist (M1) |
 | [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); M3 step 1 added `Config` (JSON `version` 1: `headroom` + `chain` of `preamp`/`eq`/`balance`, parsed with `serde`, errors with `thiserror`), `Graph` (prepared chain) and `Config::compile` (limits values, drops neutral nodes, adds automatic headroom, merges preamps; D-35..D-37); M3 step 2 added `Runner` + `GraphSender` (the audio-thread side: takes new graphs through an `rtrb` queue, crossfades 20 ms, hands old graphs back to be freed on the control thread, falls back to the input on NaN or a peak above 4.0, skips silence; D-38, D-39, D-41); depends on `sfx-dsp`, `serde`, `serde_json`, `thiserror`, `rtrb`; still no file or Windows code; wiring into the APO is M3 step 3 |
 | [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with the engine's JSON config, offline | exists (M1, config since M3); binary + library, uses `sfx-engine` (`Config::parse` + `compile`), `--config` only |
-| [sfx-apo](../crates/sfx-apo/) | the APO: COM glue and panic boundary | M2 in progress: `processor` (safe: format check, `Preamp` -12 dB, panic caught, sticky bypass), `com` (the four APO interfaces, unsafe), `aggregate` (a full aggregable COM object: inner `IUnknown` plus delegating interface slots, which `audiodg` requires, D-28/D-31) and `dll` (`DllGetClassObject`, `DllCanUnloadNow`) exist; depends on `sfx-engine` and `windows`; `build.rs` + `sfx_apo.rc` embed a VERSIONINFO resource into the DLL; registered by `scripts/` on one endpoint for the spike (slot EFX, SFX or MFX, `-Slot`); `audiodg` loads it and processes audio in the MFX slot, survives an `audiosrv` restart and a panic in the effect (bypass) (D-27, D-31..D-33); the EFX slot is not run on the laptop but works on the desktop (HyperX Cloud 2, D-34) |
+| [sfx-apo](../crates/sfx-apo/) | the APO: COM glue, panic boundary, config file and watcher | M3 step 3 added `engine` (`EngineEffect`: reads `%ProgramData%\system-audio-fx\config\config.json` when the stream is locked, a watcher thread polls it every 500 ms and hands new graphs to the `Runner`; a broken or removed file keeps the last graph; the thread is joined at unlock), `fpu` (`MXCSR` flush-to-zero around each block, inline asm, x64), `timing` (`QueryPerformanceCounter` summary logged at unlock), `paths`, and leveled logging with rotation (D-42); the fixed -12 dB spike gain is gone. M2 part: `processor` (safe: format check, `Preamp` -12 dB, panic caught, sticky bypass), `com` (the four APO interfaces, unsafe), `aggregate` (a full aggregable COM object: inner `IUnknown` plus delegating interface slots, which `audiodg` requires, D-28/D-31) and `dll` (`DllGetClassObject`, `DllCanUnloadNow`) exist; depends on `sfx-engine` and `windows` (feature `Win32_System_Performance` added); `build.rs` + `sfx_apo.rc` embed a VERSIONINFO resource into the DLL; registered by `scripts/` on one endpoint for the spike (slot EFX, SFX or MFX, `-Slot`); `audiodg` loads it and processes audio in the MFX slot, survives an `audiosrv` restart and a panic in the effect (bypass) (D-27, D-31..D-33); the EFX slot is not run on the laptop but works on the desktop (HyperX Cloud 2, D-34) |
 | `sfx-ipc` | shared memory layout, pipe protocol | planned (M4) |
 | `sfx-tray` | tray service | planned (M4) |
 | `sfx-install-service` | SYSTEM service | planned (M5) |

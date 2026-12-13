@@ -115,6 +115,7 @@ Write-Host "  - HKLM\SOFTWARE\Classes\AudioEngine\AudioProcessingObjects\$script
 Write-Host "  - endpoint FxProperties  $clsidValue = $script:ApoClsid   ($($slotInfo.Label))"
 Write-Host "  - endpoint FxProperties  $modesValue = $script:ModeDefault"
 Write-Host '  - a log folder that LOCAL SERVICE may write to (the APO logs its steps there)'
+Write-Host "  - a config folder, $script:ConfigDir (LOCAL SERVICE reads, users may write; put config.json there)"
 Write-Host '  - the Windows Audio service is restarted'
 Write-Host ''
 
@@ -163,6 +164,7 @@ Write-Host "Backup written: $backupDir"
 # ---- 3. apply ----------------------------------------------------------------------------
 try {
     New-LogDirectory
+    New-ConfigDirectory
     Stop-AudioService
 
     Remove-InstalledDll    # from either location, so switching between them leaves one copy

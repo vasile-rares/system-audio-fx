@@ -5,10 +5,13 @@
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
+use std::path::PathBuf;
 use std::ptr;
+use std::sync::Once;
 
 use sfx_apo::com::{CLSID_SFX_APO, REGISTRATION_FLAGS};
 use sfx_apo::dll::DllGetClassObject;
+use sfx_apo::paths;
 use windows::Win32::Foundation::{CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION};
 use windows::Win32::Media::Audio::Apo::{
     APO_CONNECTION_DESCRIPTOR, APO_CONNECTION_PROPERTY, APOERR_FORMAT_NOT_SUPPORTED,
@@ -78,7 +81,27 @@ fn media_type(sample_rate: u32, channels: u16, float: bool) -> IAudioMediaType {
     .into()
 }
 
+/// The APO reads its chain from a config file; these tests use one of their own (a -12 dB
+/// preamp, no headroom) instead of whatever is on the machine.
+fn use_test_config() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let dir: PathBuf =
+            std::env::temp_dir().join(format!("sfx-apo-com-tests-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        std::fs::write(
+            &file,
+            r#"{ "version": 1, "headroom": "off",
+                 "chain": [ { "type": "preamp", "gain_db": -12 } ] }"#,
+        )
+        .unwrap();
+        assert!(paths::use_config_file(file));
+    });
+}
+
 fn class_factory() -> IClassFactory {
+    use_test_config();
     let mut raw: *mut c_void = ptr::null_mut();
     // SAFETY: valid GUID pointers and a valid out-pointer.
     let hr = unsafe { DllGetClassObject(&CLSID_SFX_APO, &IClassFactory::IID, &mut raw) };

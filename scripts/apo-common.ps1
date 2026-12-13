@@ -8,6 +8,8 @@ $script:InstallDir      = Join-Path $env:ProgramFiles 'system-audio-fx'
 $script:BackupRoot      = Join-Path $env:ProgramData 'system-audio-fx\backup'
 $script:LogDir          = Join-Path $env:ProgramData 'system-audio-fx\logs'
 $script:LogFile         = Join-Path $script:LogDir 'apo.log'
+$script:ConfigDir       = Join-Path $env:ProgramData 'system-audio-fx\config'
+$script:ConfigFile      = Join-Path $script:ConfigDir 'config.json'
 
 $script:RenderRoot      = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
 $script:ComKey          = "HKLM:\SOFTWARE\Classes\CLSID\$($script:ApoClsid)"
@@ -142,4 +144,13 @@ function New-LogDirectory {
     New-Item -ItemType Directory -Path $script:LogDir -Force | Out-Null
     & icacls.exe $script:LogDir /grant '*S-1-5-19:(OI)(CI)M' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on $script:LogDir" }
+}
+
+# The config folder (D-35): the APO runs as LocalService and only reads it (S-1-5-19, read);
+# normal users may write it (S-1-5-32-545 = Users, modify), so the tray service can save presets
+# without administrator rights. The script never creates or changes config.json itself.
+function New-ConfigDirectory {
+    New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null
+    & icacls.exe $script:ConfigDir /grant '*S-1-5-19:(OI)(CI)R' '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $script:ConfigDir" }
 }

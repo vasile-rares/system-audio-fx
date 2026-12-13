@@ -140,6 +140,16 @@ impl Processor {
         }
     }
 
+    /// Called when Windows unlocks the APO: lets the effect free what only streaming needs
+    /// (the config watcher thread). Blocks pass through until the next `configure`.
+    pub fn release(&mut self) {
+        let effect = &mut self.effect;
+        if catch_unwind(AssertUnwindSafe(|| effect.release())).is_err() {
+            self.faulted.store(true, Ordering::Relaxed);
+        }
+        self.config = None;
+    }
+
     /// For the COM layer: something outside the effect went wrong (a panic in the glue).
     pub fn mark_faulted(&self) {
         self.faulted.store(true, Ordering::Relaxed);
@@ -329,6 +339,37 @@ mod tests {
         let mut after = [0.5_f32; 4];
         p.process(&mut after);
         assert_eq!(after, [0.5; 4], "bypass leaves the block untouched");
+    }
+
+    #[test]
+    fn releasing_lets_the_effect_go_and_passes_blocks_through_until_the_next_configure() {
+        let mut p = active_processor();
+        p.release();
+        assert_eq!(p.mode(), Mode::NotConfigured);
+        let mut data = [0.5_f32, -0.5];
+        p.process(&mut data);
+        assert_eq!(data, [0.5, -0.5]);
+        assert_eq!(p.configure(STEREO_48K), Mode::Active);
+    }
+
+    #[test]
+    fn a_panic_in_release_is_caught() {
+        struct BadRelease;
+        impl Effect for BadRelease {
+            fn prepare(&mut self, _config: StreamConfig) {}
+            fn release(&mut self) {
+                panic!("boom in release");
+            }
+            fn params(&self) -> Vec<ParamInfo> {
+                Vec::new()
+            }
+            fn set_param(&mut self, _index: usize, _value: f32) {}
+            fn process(&mut self, _buf: &mut AudioBuffer<'_>) {}
+        }
+        let mut p = Processor::new(Box::new(BadRelease));
+        p.configure(STEREO_48K);
+        p.release();
+        assert_eq!(p.mode(), Mode::Faulted);
     }
 
     #[test]

@@ -16,7 +16,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M0 | Setup | done |
 | M1 | DSP core, offline | done |
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
-| M3 | Engine inside the APO | in progress: decided (D-35..D-40), steps 1 and 2 of 4 done |
+| M3 | Engine inside the APO | in progress: decided (D-35..D-40), steps 1 to 3 of 4 done |
 | M4 | Tray service and IPC | |
 | M5 | Install service | |
 | M6 | Interface | |
@@ -85,10 +85,11 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
      processor mode Faulted`, and no `audiodg` crash (D-33). The normal DLL was rebuilt
      afterwards.
 - **M3 in progress:** decided with `/grilling` (D-35..D-40); steps 1 (config, `Graph`, compiler,
-  `sfx-wav-cli --config`) and 2 (the `Runner`) are done, next is step 3, the wiring in `sfx-apo`. Steps are listed under M3 below.
+  `sfx-wav-cli --config`), 2 (the `Runner`) and 3 (the wiring in `sfx-apo`) are done; next is step 4,
+  the real test in `audiodg` on the laptop and the desktop. Steps are listed under M3 below.
 - **Open questions:** the UI framework and the licence are decided later (the config format is
   decided, D-35).
-- **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence); the APO does not use it yet.
+- **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
 
 Updated at the end of every task, together with [ARCHITECTURE.md](ARCHITECTURE.md) and
 [DECISIONS.md](DECISIONS.md).
@@ -163,7 +164,10 @@ Decided with `/grilling` (D-35 to D-40). Steps, each building and passing the ch
    output to bypass, silent input skipped, a ringing tail never cut); behind the runner a
    10-band chain costs 31 us per block and silence 0.9 us (D-41).
 3. **APO wiring** (`sfx-apo`): read and poll the file, background thread, `MXCSR`,
-   `QueryPerformanceCounter` summary, log levels and rotation, ACL in the registration script.
+   `QueryPerformanceCounter` summary, log levels and rotation, ACL in the registration script
+   - **done**, not yet run in `audiodg`: 35 + 17 + 1 + 1 tests in the crate, including one that
+   edits the config of a running APO through the real COM interfaces (no jump, a broken file
+   changes nothing, unlock stops the thread) (D-42).
 4. **Real test** on the laptop (MFX) and the desktop (EFX): edit the config while music plays;
    CPU summary from `apo.log`.
 

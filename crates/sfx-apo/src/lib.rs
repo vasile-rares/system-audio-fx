@@ -1,9 +1,13 @@
 //! The Audio Processing Object (APO): the DLL that `audiodg.exe` loads.
 //!
 //! - `processor`: safe logic (format check, effect, panic to bypass), tested without Windows.
+//! - `engine`: the config file, the thread that watches it and the `Runner` (D-35, D-38).
 //! - `com`: the COM interfaces Windows calls; the only place with real `unsafe`.
 //! - `dll`: the exported entry points (`DllGetClassObject`, `DllCanUnloadNow`).
-//! - `log`: debugger output for lifecycle events.
+//! - `fpu`: flush-to-zero for denormals around each block (a tiny `unsafe` function).
+//! - `timing`: how long the blocks take, summarised in the log.
+//! - `log`: leveled lines to the debugger and to `apo.log`.
+//! - `paths`: where the config file and the log live.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 // MSVC says the two exported entry points "should be PRIVATE" (LNK4104). They are meant for
@@ -13,5 +17,9 @@
 mod aggregate;
 pub mod com;
 pub mod dll;
+pub mod engine;
+mod fpu;
 mod log;
+pub mod paths;
 pub mod processor;
+mod timing;

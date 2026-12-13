@@ -455,6 +455,32 @@ row of 20 ms fades. Rejected: skipping to the newest graph (a lost intermediate 
 asked for, and no real gain at one reload per 500 ms). Measured: the runner's input copy and
 scans add about 3 us to a 10-band chain; silence costs 0.9 us per block.
 
+### D-42 · M3 step 3: how the APO runs the engine
+Details found while wiring the `Runner` into `sfx-apo`. (1) `EngineEffect` is an `Effect` that
+owns the `Runner` and the watcher, so `Processor` (panic boundary, modes) is unchanged and runs it
+like any other effect; to stop the watcher at `UnlockForProcess` the `Effect` trait got a
+default `release()`, called through `Processor::release` inside `catch_unwind`. Rejected: a
+`Processor` that knows about `Runner` (every panic test would change), a thread stopped only
+when the APO is destroyed (a stream that stops and restarts would leave it polling). (2) The
+runner always uses pieces of at most 4096 frames, not the `u32MaxFrameCount` from the lock:
+`Effect::prepare` does not receive it, and any value is correct because longer blocks are
+processed in pieces. (3) The watcher sleeps with `mpsc::recv_timeout`, so dropping the sender
+stops it at once instead of after up to 500 ms; the file is compared by modified time and size,
+read once per change (a bad file is not read again until it changes), a removed file keeps the
+last graph, and a graph the full queue refused is retried at the next look. A new file that
+appears later is picked up the same way. (4) Tests reach the APO through COM with
+`paths::use_config_file` (a `OnceLock`), not an environment variable that production could be
+fooled by. (5) Logging has four levels, `ERROR`, `WARN`, `INFO` and `DEBUG` (D-40 named three;
+`DEBUG` keeps the lifecycle chatter out of the way when looking for an error); `apo.log` is
+renamed to `apo.log.1` at 512 KB instead of being cut. (6) Timing is the sum of
+`QueryPerformanceCounter` ticks around `Processor::process` (blocks with `BUFFER_SILENT` are not
+timed), reported at unlock as average, longest block and busy time divided by the audio time of the
+timed blocks. (7) `MXCSR` is read and written with inline `asm!` (`stmxcsr`/`ldmxcsr`) because the
+`std::arch` intrinsics are deprecated; other architectures get a no-op. (8) The registration
+script creates `%ProgramData%\system-audio-fx\config` with LOCAL SERVICE read and Users modify
+and leaves `config.json` to the owner. Rejected for the ACL: Administrators only (the tray service
+in M4 must write as a normal user).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

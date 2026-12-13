@@ -1,25 +1,71 @@
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::Win32::System::Diagnostics::Debug::OutputDebugStringW;
 use windows::core::PCWSTR;
 
-/// The log is cut back to nothing when it grows past this, so it never fills the disk.
+use crate::paths;
+
+/// When the log grows past this it becomes `apo.log.1` (replacing the previous one) and a new
+/// `apo.log` starts, so the logs never take more than about twice this on disk.
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
-/// Records one lifecycle event: in the debugger output (DebugView) and in
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl Level {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Error => "ERROR",
+            Self::Warn => "WARN ",
+            Self::Info => "INFO ",
+            Self::Debug => "DEBUG",
+        }
+    }
+}
+
+/// Something went wrong and the user would want to know (a config that cannot be loaded).
+pub fn error(message: &str) {
+    write(Level::Error, message);
+}
+
+/// Something was not done exactly as asked (a value limited, a reload that has to wait).
+pub fn warn(message: &str) {
+    write(Level::Warn, message);
+}
+
+/// A normal event worth a line: a config loaded, a stream stopped with its statistics.
+pub fn info(message: &str) {
+    write(Level::Info, message);
+}
+
+/// Lifecycle chatter of the COM methods: every format check, lock and unlock.
+pub fn debug(message: &str) {
+    write(Level::Debug, message);
+}
+
+/// Records one event: in the debugger output (DebugView) and in
 /// `%ProgramData%\system-audio-fx\logs\apo.log`.
 ///
-/// It allocates and does file I/O, so it is for lifecycle methods only (`Initialize`,
-/// `LockForProcess`, ...), never for `APOProcess`. The folder is created by the registration
-/// script, which also gives LocalService write access; if it is missing, nothing is written
-/// to a file (the APO never creates folders itself).
-pub fn debug(message: &str) {
-    let line = format!("{} pid={} {message}", timestamp(), std::process::id());
+/// It allocates and does file I/O, so it is for lifecycle methods and the background thread
+/// only, never for `APOProcess`. The folder is created by the registration script, which also
+/// gives LocalService write access; if it is missing, nothing is written to a file (the APO
+/// never creates folders itself).
+fn write(level: Level, message: &str) {
+    let line = format_line(level, &timestamp(), std::process::id(), message);
     to_debugger(&line);
     to_file(&line);
+}
+
+fn format_line(level: Level, timestamp: &str, pid: u32, message: &str) -> String {
+    format!("{timestamp} {} pid={pid} {message}", level.label())
 }
 
 fn to_debugger(line: &str) {
@@ -30,27 +76,27 @@ fn to_debugger(line: &str) {
     unsafe { OutputDebugStringW(PCWSTR(wide.as_ptr())) };
 }
 
-fn log_path() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    base.join("system-audio-fx").join("logs").join("apo.log")
-}
-
 fn to_file(line: &str) {
-    let path = log_path();
-    if !path.parent().is_some_and(|dir| dir.is_dir()) {
+    let path = paths::log_path();
+    if !path.parent().is_some_and(Path::is_dir) {
         return;
     }
-    let too_big = std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES);
-    let mut options = OpenOptions::new();
-    if too_big {
-        options.write(true).truncate(true);
-    } else {
-        options.append(true).create(true);
-    }
+    rotate_if_big(&path);
     // A log that cannot be written must never disturb the audio.
+    let mut options = OpenOptions::new();
+    options.append(true).create(true);
     if let Ok(mut file) = options.open(path) {
         let _ = writeln!(file, "{line}");
+    }
+}
+
+/// `apo.log` -> `apo.log.1` once it is too big. A failed rename is ignored: the log then
+/// simply keeps growing until the next try.
+fn rotate_if_big(path: &Path) {
+    if fs::metadata(path).is_ok_and(|meta| meta.len() > MAX_LOG_BYTES) {
+        let mut older = path.as_os_str().to_owned();
+        older.push(".1");
+        let _ = fs::rename(path, older);
     }
 }
 
@@ -95,6 +141,35 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_has_the_time_the_level_the_process_and_the_message() {
+        assert_eq!(
+            format_line(Level::Error, "2026-12-13 01:06:57.042Z", 77, "boom"),
+            "2026-12-13 01:06:57.042Z ERROR pid=77 boom"
+        );
+        assert!(format_line(Level::Warn, "t", 1, "m").contains(" WARN  pid="));
+    }
+
+    #[test]
+    fn a_big_log_becomes_the_older_log() {
+        let dir = std::env::temp_dir().join(format!("sfx-apo-log-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("apo.log");
+        let older = dir.join("apo.log.1");
+
+        fs::write(&log, b"small").unwrap();
+        rotate_if_big(&log);
+        assert!(log.exists() && !older.exists(), "a small log is left alone");
+
+        fs::write(&older, b"previous").unwrap();
+        fs::write(&log, vec![b'x'; MAX_LOG_BYTES as usize + 1]).unwrap();
+        rotate_if_big(&log);
+        assert!(!log.exists());
+        assert_eq!(fs::metadata(&older).unwrap().len(), MAX_LOG_BYTES + 1);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn formats_the_epoch() {
