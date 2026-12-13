@@ -75,6 +75,10 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
      (`UnlockForProcess`, object destroyed). Loading and processing in `audiodg` work (D-32).
      A restart of `audiosrv` with the APO registered also works: the new `audiodg` loads the
      DLL on its own and locks it again, no crash (step 3 **done**).
+     Second PC (desktop, HyperX Cloud 2, Equalizer APO in SFX + EFX): our APO in the **EFX**
+     slot loads, locks and processes (6022 blocks, -12 dB heard, no problem), so the working
+     slot differs per device (D-34); the installer will have to choose it per endpoint. It ran
+     next to Equalizer APO's SFX for 82480 blocks and survived an `audiosrv` restart.
   4. Panic test with the `fault-injection` feature - **done**: `FAULT_AFTER_BLOCKS` = 1000, the
      effect panicked about 10 s after the lock; the owner heard the volume go up to the
      unprocessed level without a gap, `apo.log` shows `UnlockForProcess after 3337 blocks,

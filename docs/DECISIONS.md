@@ -329,6 +329,34 @@ sound was running before). Result: the owner heard the volume rise to the unproc
 after 10 s, `apo.log` logged mode `Faulted` after 3337 blocks, no `audiodg` crash. The DLL for the test is built with
 `cargo build -p sfx-apo --features fault-injection` and must never stay installed.
 
+### D-34 · EFX works on the desktop PC: the slot depends on the device, not on our APO
+Second machine: desktop, "HyperX Cloud 2" endpoint. There Equalizer APO is installed in
+**SFX + EFX** (its Configurator option "Install as SFX/EFX"; its own registry copy shows EFX was
+empty before and MFX still holds Microsoft's `WM audio GFX APO`), while on the laptop it uses
+SFX + MFX. Our APO registered in the **EFX** slot (`-Slot Efx -ReplaceExisting
+-InstallInSystem32`, replacing Equalizer APO's EFX only) was locked at 48 kHz / 2 ch / float32,
+processed 6022 blocks in mode `Active`, the owner heard the -12 dB and no audio problem; no
+`audiodg` crash. So the D-27 conclusion "EFX is never run" held for the laptop endpoint only:
+Windows runs an effect in a slot when something sensible sits there on that device, and it
+differs per device and per Equalizer APO install mode. Consequence for M3/M5: the installer
+cannot assume one slot; it must read the endpoint's `FxProperties`, see what is where, and pick
+(SFX/MFX/EFX) per device. Also checked, same machine: with Equalizer APO's HyperX config enabled the owner heard its
+EQ while our APO stayed locked for 824 s (`UnlockForProcess after 82480 blocks`, 10 ms each,
+mode `Active`), so the two coexist (SFX theirs, EFX ours). Where their config runs: it has no `Stage:` line,
+so I expected its filters to be post-mix (the EFX we replaced) and its SFX to only pass audio
+through. Test: with our APO in EFX and their config on, the `Copy: L=R R=L` channel swap was
+heard (our APO cannot swap channels), so in this install mode their **SFX instance applies the
+default-stage config as well**. The assumption was wrong. Seen with the channel swap; the EQ
+filters were not measured separately. The reverse test (our APO removed, Equalizer APO taken
+out of SFX with a one-off script, its own EFX kept) also gave the swap: **each of its two
+instances applies the config on its own**. How they behave when both are in place (they do
+not seem to apply it twice; the swap would cancel) is not known; read their source if it ever
+matters. State afterwards: everything back as at the start, ours unregistered. A restart of `audiosrv` released the APO
+cleanly and the new `audiodg` locked it again with no crash. Note for tests: the log prints the
+block count only at `UnlockForProcess`, and the HyperX graph stays open in silence, so a count
+needs a service restart or `unregister-apo.ps1`. Rejected: fixing
+MFX as the only slot (it would fail on devices where Windows leaves MFX unused).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.
