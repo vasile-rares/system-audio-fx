@@ -16,7 +16,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M0 | Setup | done |
 | M1 | DSP core, offline | done |
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
-| M3 | Engine inside the APO | in progress: decided (D-35..D-40), step 1 of 4 done |
+| M3 | Engine inside the APO | in progress: decided (D-35..D-40), steps 1 and 2 of 4 done |
 | M4 | Tray service and IPC | |
 | M5 | Install service | |
 | M6 | Interface | |
@@ -84,11 +84,11 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
      unprocessed level without a gap, `apo.log` shows `UnlockForProcess after 3337 blocks,
      processor mode Faulted`, and no `audiodg` crash (D-33). The normal DLL was rebuilt
      afterwards.
-- **M3 in progress:** decided with `/grilling` (D-35..D-40); step 1 (config, `Graph`, compiler,
-  `sfx-wav-cli --config`) is done, next is step 2, the runner. Steps are listed under M3 below.
+- **M3 in progress:** decided with `/grilling` (D-35..D-40); steps 1 (config, `Graph`, compiler,
+  `sfx-wav-cli --config`) and 2 (the `Runner`) are done, next is step 3, the wiring in `sfx-apo`. Steps are listed under M3 below.
 - **Open questions:** the UI framework and the licence are decided later (the config format is
   decided, D-35).
-- **Known gap from M1:** silence still costs as much as sound (no skip yet); planned in M3.
+- **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence); the APO does not use it yet.
 
 Updated at the end of every task, together with [ARCHITECTURE.md](ARCHITECTURE.md) and
 [DECISIONS.md](DECISIONS.md).
@@ -158,7 +158,10 @@ Decided with `/grilling` (D-35 to D-40). Steps, each building and passing the ch
    - **done**: 81 tests in `sfx-engine` (28 new), 12 + 18 in the tool; `--preset`, `--gain`,
    `--balance` and `--no-headroom` are gone, the two example files use the new format.
 2. **Runner** (`sfx-engine`): graph swap through two `rtrb` queues, 20 ms crossfade, bypass on
-   NaN or a peak above 4.0, silence skipping, all tested without Windows.
+   NaN or a peak above 4.0, silence skipping, all tested without Windows - **done**: 17 tests
+   (no jump larger than the fade's slope, old graph freed on the control thread, NaN and loud
+   output to bypass, silent input skipped, a ringing tail never cut); behind the runner a
+   10-band chain costs 31 us per block and silence 0.9 us (D-41).
 3. **APO wiring** (`sfx-apo`): read and poll the file, background thread, `MXCSR`,
    `QueryPerformanceCounter` summary, log levels and rotation, ACL in the registration script.
 4. **Real test** on the laptop (MFX) and the desktop (EFX): edit the config while music plays;

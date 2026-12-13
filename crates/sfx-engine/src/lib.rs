@@ -11,6 +11,7 @@ mod config;
 mod effect;
 mod effects;
 mod graph;
+mod runner;
 mod stream;
 
 pub use buffer::{AudioBuffer, BufferError};
@@ -19,4 +20,5 @@ pub use config::{Band, CONFIG_VERSION, Config, ConfigError, Headroom, Node};
 pub use effect::{Effect, ParamInfo};
 pub use effects::{Balance, BandKind, EqBand, ParametricEq, Preamp};
 pub use graph::Graph;
+pub use runner::{GraphSender, Runner, RunnerStats};
 pub use stream::StreamConfig;

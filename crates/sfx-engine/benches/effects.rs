@@ -13,7 +13,9 @@ use criterion::measurement::WallTime;
 use criterion::{
     BatchSize, BenchmarkGroup, Criterion, Throughput, criterion_group, criterion_main,
 };
-use sfx_engine::{AudioBuffer, Balance, Effect, EqBand, ParametricEq, Preamp, StreamConfig};
+use sfx_engine::{
+    AudioBuffer, Balance, Effect, EqBand, Graph, ParametricEq, Preamp, Runner, StreamConfig,
+};
 
 const SAMPLE_RATE: u32 = 48_000;
 const CHANNELS: usize = 2;
@@ -155,6 +157,42 @@ fn chain_bench(c: &mut Criterion) {
     group.finish();
 }
 
+/// The same chain behind the `Runner`: what the APO really runs. The difference to
+/// `chain_bench` is the cost of the safety nets (input copy, scans of the input and output).
+fn runner_bench(c: &mut Criterion) {
+    let signal = noise(FRAMES * CHANNELS);
+    let silence = vec![0.0_f32; FRAMES * CHANNELS];
+    let stream = StreamConfig::new(SAMPLE_RATE, CHANNELS);
+    let graph = || {
+        let effects: Vec<Box<dyn Effect>> = vec![
+            Box::new(Preamp::new(-6.0)),
+            Box::new(ParametricEq::new(ten_bands())),
+            Box::new(Balance::new(0.3)),
+        ];
+        Graph::from_effects(effects, stream)
+    };
+
+    let mut group = c.benchmark_group("runner");
+    group.throughput(Throughput::Elements(FRAMES as u64));
+    for (name, input) in [
+        ("preamp + EQ 10 bands + balance", &signal),
+        ("same, silence in (skipped after 2 blocks)", &silence),
+    ] {
+        let (mut runner, _sender) = Runner::new(stream, FRAMES, Some(graph()));
+        group.bench_function(name, |b| {
+            b.iter_batched_ref(
+                || input.clone(),
+                |data| {
+                    let mut buf = AudioBuffer::new(data, CHANNELS).unwrap();
+                    runner.process(black_box(&mut buf));
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+    group.finish();
+}
+
 /// Work done outside the audio thread, to see what it costs there if called by mistake.
 fn control_benches(c: &mut Criterion) {
     let mut group = c.benchmark_group("control side (not for the audio thread)");
@@ -181,6 +219,6 @@ criterion_group! {
     config = Criterion::default()
         .warm_up_time(Duration::from_secs(1))
         .measurement_time(Duration::from_secs(3));
-    targets = process_benches, chain_bench, control_benches
+    targets = process_benches, chain_bench, runner_bench, control_benches
 }
 criterion_main!(benches);

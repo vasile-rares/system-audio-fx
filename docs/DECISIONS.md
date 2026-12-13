@@ -436,6 +436,25 @@ bypass, silence skipping; the owner editing the config while music plays on both
 summary from `apo.log` within 1-2 % of one core. Rejected: a logging crate (a large dependency in
 a DLL inside `audiodg`), fixing one slot (D-34), measuring only with `criterion`.
 
+### D-41 · `Runner` details that D-38 and D-39 left open
+Found while building M3 step 2. (1) A swap only starts when the queue back to the control thread
+has two free slots (a swap can send back two graphs: a stale one at once, the old one when the
+fade ends), so a graph is never freed on the audio thread; if a push still failed, the graph is
+leaked and counted (`RunnerStats::leaked`, should stay 0) rather than dropped. Rejected: a spare
+slot for stuck graphs (more state for a case that cannot happen). (2) A block whose input is
+NaN, infinite or beyond +12 dBFS is passed through untouched and does not trip the bypass:
+feeding NaN to an IIR filter would poison its state for good, and the input is not our fault.
+(3) After a trip the old graph is stale: when the next graph arrives it is sent back and the
+fade starts from the unprocessed input; the first graph of a stream fades in from the input
+the same way, but a graph passed to `Runner::new` starts at once. (4) Silence: the skipped
+state ends at the first non-zero input sample, the effects are reset when it starts, and a new
+graph or a trip clears it. (5) A host block longer than the promised `max_frames` is processed
+in pieces, and a buffer whose channel count differs from the stream passes through. (6) New
+graphs are taken one at a time and only when no fade is running; a burst of reloads becomes a
+row of 20 ms fades. Rejected: skipping to the newest graph (a lost intermediate version nobody
+asked for, and no real gain at one reload per 500 ms). Measured: the runner's input copy and
+scans add about 3 us to a 10-band chain; silence costs 0.9 us per block.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

@@ -319,6 +319,34 @@ channels of a surround frame.
   the same crate, so `config.rs` holds the data and `compile.rs` adds `Config::compile`
   (C#: a `partial class`, loosely).
 
+## Handing objects between threads: `rtrb`, `take`, `replace` (M3)
+
+- **A lock-free queue of whole objects.** `RingBuffer::new(8)` gives a `(Producer<Graph>,
+  Consumer<Graph>)` pair. `push(graph)` *moves* the graph into the queue (no copy of the audio
+  chain, just its few fields), `pop()` moves it out on the other side. The type system makes
+  the hand-over safe: after `push` the sender no longer owns the graph and cannot touch it
+  (C++: `std::move` into a queue, but a use-after-move is a compile error here; C#: a
+  `ConcurrentQueue` where the sender simply must not keep a reference). A `Graph` can cross
+  threads because it is `Send`, which holds since every `Box<dyn Effect>` in it is `Send`.
+- **Who frees it matters.** A value is dropped (its destructor runs, its memory is freed) where
+  its last owner goes out of scope. So the audio thread never drops an old graph: it pushes it
+  into a second queue, and `GraphSender::collect_retired` drops it on the control thread. A test
+  checks the thread id inside a `Drop` impl. `std::mem::forget(x)` skips the destructor (a leak,
+  but safe); it is the fallback that is never expected to run.
+- **`Option::take` and `replace`.** `self.fade.take()` moves the value out of an `Option` field
+  and leaves `None` behind, `self.current.replace(new)` puts `new` in and returns the old
+  value. Rust does not let you move out of a field of `&mut self` and leave it empty, so these
+  are the way to "steal" a field (C++: `std::exchange`; C#: read the field and set it to
+  `null`).
+- **Disjoint field borrows.** In `process_piece` the method holds `&mut self.dry` and
+  `&mut self.fade` at the same time; Rust allows it because they are different fields, but not
+  if one of the borrows came from a `&mut self` *method* call. That is why helper functions like
+  `run(graph, samples, channels)` and `mix(...)` are free functions and not methods.
+- **`let ... else`** (`let Some(x) = y else { return };`) leaves the function early when the
+  pattern does not match; it is the audio-thread replacement for `unwrap`.
+- **NaN and comparisons.** `!(x <= limit)` is true for NaN, which is why it was written that
+  way, but clippy dislikes it; `x.is_finite() && x.abs() <= limit` says the same in words.
+
 ## Benchmarks (M1)
 
 - A file in `benches/` is a program of its own. `[[bench]] name = "effects"` with

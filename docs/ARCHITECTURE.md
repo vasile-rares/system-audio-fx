@@ -5,8 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M3 step 1 (config, `Graph` and compiler in `sfx-engine`; `sfx-wav-cli` on the
-engine's config). Everything below marked "exists" is in `crates/`.
+Last updated: M3 step 2 (`Runner` in `sfx-engine`: graph swap, crossfade, bypass, silence skip). Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -52,7 +51,7 @@ Dependencies point downwards: a crate only knows the ones below it.
 | Crate | Purpose | Status |
 |-------|---------|--------|
 | [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind`, `SmoothedValue` exist (M1) |
-| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); M3 step 1 added `Config` (JSON `version` 1: `headroom` + `chain` of `preamp`/`eq`/`balance`, parsed with `serde`, errors with `thiserror`), `Graph` (prepared chain) and `Config::compile` (limits values, drops neutral nodes, adds automatic headroom, merges preamps; D-35..D-37); depends on `sfx-dsp`, `serde`, `serde_json`, `thiserror`; still no file or Windows code; runner (swap, crossfade, bypass, silence) planned (M3 step 2) |
+| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); M3 step 1 added `Config` (JSON `version` 1: `headroom` + `chain` of `preamp`/`eq`/`balance`, parsed with `serde`, errors with `thiserror`), `Graph` (prepared chain) and `Config::compile` (limits values, drops neutral nodes, adds automatic headroom, merges preamps; D-35..D-37); M3 step 2 added `Runner` + `GraphSender` (the audio-thread side: takes new graphs through an `rtrb` queue, crossfades 20 ms, hands old graphs back to be freed on the control thread, falls back to the input on NaN or a peak above 4.0, skips silence; D-38, D-39, D-41); depends on `sfx-dsp`, `serde`, `serde_json`, `thiserror`, `rtrb`; still no file or Windows code; wiring into the APO is M3 step 3 |
 | [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with the engine's JSON config, offline | exists (M1, config since M3); binary + library, uses `sfx-engine` (`Config::parse` + `compile`), `--config` only |
 | [sfx-apo](../crates/sfx-apo/) | the APO: COM glue and panic boundary | M2 in progress: `processor` (safe: format check, `Preamp` -12 dB, panic caught, sticky bypass), `com` (the four APO interfaces, unsafe), `aggregate` (a full aggregable COM object: inner `IUnknown` plus delegating interface slots, which `audiodg` requires, D-28/D-31) and `dll` (`DllGetClassObject`, `DllCanUnloadNow`) exist; depends on `sfx-engine` and `windows`; `build.rs` + `sfx_apo.rc` embed a VERSIONINFO resource into the DLL; registered by `scripts/` on one endpoint for the spike (slot EFX, SFX or MFX, `-Slot`); `audiodg` loads it and processes audio in the MFX slot, survives an `audiosrv` restart and a panic in the effect (bypass) (D-27, D-31..D-33); the EFX slot is not run on the laptop but works on the desktop (HyperX Cloud 2, D-34) |
 | `sfx-ipc` | shared memory layout, pipe protocol | planned (M4) |
@@ -84,8 +83,9 @@ Rules that keep the structure honest:
 
 ## Audio thread
 
-`Effect::process` and everything it calls: no allocation, locks, I/O, logging or panicking
-paths. Details in [crates/CLAUDE.md](../crates/CLAUDE.md).
+`Runner::process` and everything it calls: no allocation, locks, I/O, logging or panicking
+paths; graphs reach it and leave it only through two lock-free queues. Details in
+[crates/CLAUDE.md](../crates/CLAUDE.md).
 
 ## Measured cost
 
@@ -101,11 +101,16 @@ machines will differ; measure again inside the APO in M3.
 | EQ, 10 bands, silence in | 21.3 us | 0.21 % |
 | EQ, 10 bands, every band gliding | 27.7 us | 0.28 % |
 | preamp + EQ 10 bands + balance | 20.2 us | 0.20 % |
+| `Runner`: preamp + EQ 10 bands + balance (graph + input copy + safety scans) | 31.4 us | 0.31 % |
+| `Runner`, same chain, silence in (skipped after two blocks) | 0.9 us | 0.01 % |
 | `set_param` on one band (control side) | 47 ns | - |
 | `headroom_db`, 10 bands (control side) | 252 us | - |
 
-A 10-band EQ runs about 500 times faster than real time, well inside the 1-2 % target. Silence
-costs the same as sound, so the "close to zero CPU during silence" target is not met yet.
+A 10-band EQ runs about 500 times faster than real time, well inside the 1-2 % target. Behind
+the `Runner` (M3 step 2) silence costs almost nothing, so the "close to zero CPU during silence"
+target is met in the engine; the same session measured the bare chain at 28.6 us (the machine
+was busier than in the first run), so the runner's input copy and scans add about 3 us (10 %).
+The real cost inside `audiodg.exe` comes from M3 step 3 (`QueryPerformanceCounter` summary).
 
 ## Not decided yet
 
