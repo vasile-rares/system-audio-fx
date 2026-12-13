@@ -481,6 +481,34 @@ script creates `%ProgramData%\system-audio-fx\config` with LOCAL SERVICE read an
 and leaves `config.json` to the owner. Rejected for the ACL: Administrators only (the tray service
 in M4 must write as a normal user).
 
+### D-43 · M3 step 4 on the desktop: the engine works inside `audiodg.exe`
+Desktop, HyperX Cloud 2, EFX slot (`-ReplaceExisting -InstallInSystem32`, release DLL), config
+copied from `exaggerated.json` and edited by the owner while music played. Result: changes were
+heard almost at once, no audio break, no clic. `apo.log` (about 170 s, 17084 blocks): 16 swaps,
+0 trips, 0 bad input, 0 rejected, **0 leaked**; 9 config loads logged and 2 syntax errors
+that kept the last graph; `timing: average 25.4 us, longest 347 us, 0.254 % of one core` for
+`preamp -12 dB > eq 2 bands`. The ACL works: the owner wrote `config.json` as a normal user and
+LOCAL SERVICE read it. The average is above the benchmark's per-band cost because it includes
+the input copy, the scans, the `MXCSR` guard and two counter reads, and a cold cache inside
+`audiodg`; it is still a tenth of the 1-2 % target. Not yet seen: the silence skip in the real
+engine (`skipped_silent` stayed 0: music played all the time, and Windows' own `BUFFER_SILENT`
+blocks never reach the runner), the NaN bypass, and the laptop (MFX). Fix found on the way:
+`unregister-apo.ps1` chose the newest backup folder by name and picked the one-off
+`eapo-sfx-...` folder, which has no `backup.json`; both scripts now only look at folders with a
+`backup.json`. Rejected: renaming the old folder (the scripts should not depend on names).
+
+### D-44 · M3 closed on the desktop: 10 bands cost 0.65 % of a core, the laptop is skipped
+Second desktop run with `ten-bands.json` (headroom auto gave `preamp -4.0 dB > eq 10 bands`),
+edited live by the owner, including a value of 30 dB that was limited to 24 with a warning in the
+log and the preamp following to -24 dB. `apo.log`: 10936 blocks, 8 swaps, 0 trips, 0 leaked,
+`average 64.6 us, longest 604.1 us, 0.646 % of one core`. That meets the "1-2 % of one core,
+typical chain" target of M3 with a factor of 1.5-3 to spare; the longest block is 6 % of the
+10 ms period. The cost is about 2.3 times the benchmark's 28 us, which is the APO's fixed work
+and a cold cache inside `audiodg`, not the filters. The owner chose to close M3 without a laptop
+(MFX) run: the same engine ran in MFX during M2 and nothing in M3 depends on the slot, but it is
+unverified with the new engine. Rejected: keeping M3 open for it (the first thing M5 does is
+choose a slot per endpoint, which will test it again).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

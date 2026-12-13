@@ -13,7 +13,9 @@
     If a step fails after the backup, the endpoint values are rolled back automatically.
     To remove everything later: scripts\unregister-apo.ps1
 
-    The sound level of the endpoint drops by 12 dB while the APO is active (spike gain).
+    Since M3 the APO applies the chain in %ProgramData%\system-audio-fx\config\config.json
+    (same format as sfx-wav-cli --config) and follows edits to it within about half a second.
+    Without that file the sound passes unchanged. The script creates the folder, not the file.
 
 .PARAMETER EndpointId
     GUID of the render endpoint, from HKLM\...\MMDevices\Audio\Render. The script prints the
@@ -28,7 +30,8 @@
     is saved in the backup and put back by unregister-apo.ps1.
 
 .PARAMETER Dll
-    The built DLL. Default: target\debug\sfx_apo.dll in this repository.
+    The built DLL. Default: target\debug\sfx_apo.dll in this repository. Use
+    target\release\sfx_apo.dll (cargo build -p sfx-apo --release) to measure the CPU cost.
 
 .PARAMETER InstallInSystem32
     Put the DLL in C:\Windows\System32 instead of Program Files. Diagnostic switch: the first
@@ -136,7 +139,8 @@ if ($originals[0].existed -and $originals[0].value -eq $script:ApoClsid) {
     # Already registered by us in this slot: the current values are not the originals. Take them
     # from the oldest backup of this endpoint and slot that saw something else there; otherwise
     # assume "absent". (Backups from before -Slot existed have no 'slot' field: they are Efx.)
-    $older = Get-ChildItem -LiteralPath $script:BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name |
+    $older = Get-ChildItem -LiteralPath $script:BackupRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'backup.json') } | Sort-Object Name |
         ForEach-Object { Get-Content -LiteralPath (Join-Path $_.FullName 'backup.json') -Raw | ConvertFrom-Json } |
         Where-Object { $_.endpoint -eq $endpoint -and $(if ($_.slot) { $_.slot } else { 'Efx' }) -eq $Slot -and $_.values[0].value -ne $script:ApoClsid } |
         Select-Object -First 1

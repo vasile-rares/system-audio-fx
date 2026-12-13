@@ -33,7 +33,10 @@ if (-not $DryRun -and -not (Test-IsAdmin)) { throw 'Run this script as administr
 
 $backup = $null
 if (-not $BackupDir -and (Test-Path -LiteralPath $script:BackupRoot)) {
-    $newest = Get-ChildItem -LiteralPath $script:BackupRoot -Directory | Sort-Object Name | Select-Object -Last 1
+    # Only folders written by register-apo.ps1 (the one-off eapo-sfx-* backups have no backup.json).
+    $newest = Get-ChildItem -LiteralPath $script:BackupRoot -Directory |
+        Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'backup.json') } |
+        Sort-Object Name | Select-Object -Last 1
     if ($newest) { $BackupDir = $newest.FullName }
 }
 if ($BackupDir) {

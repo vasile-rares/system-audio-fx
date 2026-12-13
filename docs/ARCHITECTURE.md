@@ -103,6 +103,8 @@ machines will differ; measure again inside the APO in M3.
 | EQ, 10 bands, every band gliding | 27.7 us | 0.28 % |
 | preamp + EQ 10 bands + balance | 20.2 us | 0.20 % |
 | `Runner`: preamp + EQ 10 bands + balance (graph + input copy + safety scans) | 31.4 us | 0.31 % |
+| inside `audiodg.exe` (desktop, EFX, release DLL): preamp + EQ 2 bands, average of 17084 blocks (longest 347 us) | 25.4 us | 0.254 % |
+| inside `audiodg.exe`, same machine: preamp + EQ 10 bands, average of 10936 blocks (longest 604 us) | 64.6 us | 0.646 % |
 | `Runner`, same chain, silence in (skipped after two blocks) | 0.9 us | 0.01 % |
 | `set_param` on one band (control side) | 47 ns | - |
 | `headroom_db`, 10 bands (control side) | 252 us | - |
@@ -111,7 +113,9 @@ A 10-band EQ runs about 500 times faster than real time, well inside the 1-2 % t
 the `Runner` (M3 step 2) silence costs almost nothing, so the "close to zero CPU during silence"
 target is met in the engine; the same session measured the bare chain at 28.6 us (the machine
 was busier than in the first run), so the runner's input copy and scans add about 3 us (10 %).
-The real cost inside `audiodg.exe` comes from M3 step 3 (`QueryPerformanceCounter` summary).
+Inside `audiodg.exe` the APO's own summary (M3 step 3) gave 25.4 us per block for a 2-band chain,
+well inside the target, and 64.6 us (0.65 % of one core) for a 10-band chain, about twice the
+benchmark's time because of the fixed costs of the APO and a cold cache inside `audiodg`.
 
 ## Not decided yet
 

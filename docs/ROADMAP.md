@@ -16,7 +16,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M0 | Setup | done |
 | M1 | DSP core, offline | done |
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
-| M3 | Engine inside the APO | in progress: decided (D-35..D-40), steps 1 to 3 of 4 done |
+| M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
 | M4 | Tray service and IPC | |
 | M5 | Install service | |
 | M6 | Interface | |
@@ -84,9 +84,14 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
      unprocessed level without a gap, `apo.log` shows `UnlockForProcess after 3337 blocks,
      processor mode Faulted`, and no `audiodg` crash (D-33). The normal DLL was rebuilt
      afterwards.
-- **M3 in progress:** decided with `/grilling` (D-35..D-40); steps 1 (config, `Graph`, compiler,
-  `sfx-wav-cli --config`), 2 (the `Runner`) and 3 (the wiring in `sfx-apo`) are done; next is step 4,
-  the real test in `audiodg` on the laptop and the desktop. Steps are listed under M3 below.
+- **M3 done on the desktop:** decided with `/grilling` (D-35..D-40); the four steps (config,
+  `Graph` and compiler with `sfx-wav-cli --config`; the `Runner`; the wiring in `sfx-apo`; the real
+  test) are listed under M3 below. In `audiodg` on the desktop (HyperX Cloud 2, EFX) the owner
+  edited the config while music played: changes near instant, no audio break, no trip, nothing
+  leaked; 0.254 % of one core with a 2-band chain and **0.646 % with a 10-band chain** (D-43,
+  D-44), inside the 1-2 % target. Not done: the laptop (MFX) was not retested with the new engine
+  (the owner chose to skip it); the silence skip and the NaN bypass are covered by tests only.
+  Next: M4, tray service and IPC.
 - **Open questions:** the UI framework and the licence are decided later (the config format is
   decided, D-35).
 - **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
@@ -169,7 +174,8 @@ Decided with `/grilling` (D-35 to D-40). Steps, each building and passing the ch
    edits the config of a running APO through the real COM interfaces (no jump, a broken file
    changes nothing, unlock stops the thread) (D-42).
 4. **Real test** on the laptop (MFX) and the desktop (EFX): edit the config while music plays;
-   CPU summary from `apo.log`.
+   CPU summary from `apo.log` - **desktop done** with 2 and 10 bands (D-43, D-44); the laptop
+   was skipped.
 
 **Rust:** `Arc`, atomics, `Send` / `Sync`, lock-free patterns, avoiding allocation on a
 real-time thread, threads and channels.

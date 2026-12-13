@@ -227,7 +227,7 @@ fn the_shipped_example_configs_work() {
     let dir = TempDir::new("examples");
     let input = dir.path("in.wav");
     write_tone(&input);
-    for name in ["example.json", "exaggerated.json"] {
+    for name in ["example.json", "exaggerated.json", "ten-bands.json"] {
         let config = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("presets")
             .join(name);
