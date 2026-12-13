@@ -1,0 +1,33 @@
+// Version resource of sfx_apo.dll. Windows tools (and, as an experiment, audiodg.exe) read it.
+#include <winver.h>
+
+#define SFX_VERSION_NUM 0,1,0,0
+#define SFX_VERSION_STR "0.1.0.0"
+
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION     SFX_VERSION_NUM
+PRODUCTVERSION  SFX_VERSION_NUM
+FILEFLAGSMASK   VS_FFI_FILEFLAGSMASK
+FILEFLAGS       0
+FILEOS          VOS_NT_WINDOWS32
+FILETYPE        VFT_DLL
+FILESUBTYPE     VFT2_UNKNOWN
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "system-audio-fx"
+            VALUE "FileDescription",  "System Audio FX audio processing object"
+            VALUE "FileVersion",      SFX_VERSION_STR
+            VALUE "InternalName",     "sfx_apo"
+            VALUE "OriginalFilename", "sfx_apo.dll"
+            VALUE "ProductName",      "System Audio FX"
+            VALUE "ProductVersion",   SFX_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

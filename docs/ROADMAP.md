@@ -15,7 +15,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 |---|-----------|--------|
 | M0 | Setup | done |
 | M1 | DSP core, offline | done |
-| M2 | APO spike (go / no-go) | in progress (step 1 of 4) |
+| M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
 | M3 | Engine inside the APO | |
 | M4 | Tray service and IPC | |
 | M5 | Install service | |
@@ -27,7 +27,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 
 ## Where we are
 
-- **Done:** M0 (setup) and M1 (DSP core, offline).
+- **Done:** M0 (setup), M1 (DSP core, offline) and M2 (APO spike, **go**).
   - M1 delivered: the `Effect` trait with `AudioBuffer` and `ParamInfo`; `Biquad`,
     `SmoothedValue` and coefficient gliding in `sfx-dsp`; the effects `ParametricEq`,
     `Preamp` (with automatic headroom) and `Balance` in `sfx-engine`; and the tool
@@ -38,17 +38,48 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   - Cost (`cargo bench -p sfx-engine`, Ryzen 7 7840HS): a 10-band stereo EQ takes 20 us per
     10 ms block, 0.2 % of one core (target 1-2 %); see "Measured cost" in
     [ARCHITECTURE.md](ARCHITECTURE.md).
-- **In progress:** M2, the APO spike: can Windows 11 load our own DLL in `audiodg.exe`?
+- **M2 result:** yes, Windows 11 loads our own unsigned DLL in `audiodg.exe` and runs it (MFX slot,
+  full COM aggregation, VERSIONINFO, DLL in `System32`; D-25..D-33). Next: M3, the engine inside
+  the APO. The M2 steps, kept for the record:
   Decided with `/grilling` (D-18 to D-21): direct COM with the `windows` crate, EFX slot, test
   device "Headphones", script registration with backup and undo. Steps, each building and
   passing the checks:
   1. `sfx-apo` `processor`: safe, tested logic (format check, `Preamp` -12 dB, panic caught,
      sticky bypass) - **done**, 12 tests.
-  2. `com` and `dll`: the COM interfaces and DLL exports, tried from a local test executable
-     with `CoCreateInstance`, without touching the registry.
+  2. `com` and `dll`: the COM interfaces and DLL exports - **done**: 15 integration tests
+     drive the APO through the real COM interfaces, and the built DLL was loaded once from
+     Python (`ctypes`) to check the exports. No registry touched; `CoCreateInstance` itself
+     needs the registry, so it moves to step 3.
   3. Registration script and undo in `scripts/`; the APO loads in `audiodg.exe` and the gain
-     is audible; restart of `audiosrv`.
-  4. Panic test with the `fault-injection` feature.
+     is audible; restart of `audiosrv`. **Scripts written and dry-run checked**
+     (`register-apo.ps1`, `unregister-apo.ps1`, `check-apo.ps1`, D-23). First runs on the
+     AirPods endpoint (EFX): registration works, but no volume change. The APO logs its
+     steps to a file (D-24); a Process Monitor trace (`trace-apo.ps1`) showed that `audiodg`
+     reads our registration but searches for the DLL by bare name and never opens the
+     registered full path (D-25). With the DLL in `System32` it is found but mapped
+     read-only and dropped; Equalizer APO (unsigned) loads fine on the same endpoint, so
+     signing is not the cause (D-26). With a VERSIONINFO resource (`build.rs`) the DLL
+     loads in `audiodg`, but nothing is processed in the EFX slot, which nothing else uses
+     on this PC (D-27). The first MFX test took the endpoint's audio down: the engine creates
+     effect APOs with COM aggregation, which we refused (D-28); undone with
+     `unregister-apo.ps1`, then aggregation support was added. The second MFX test got
+     further (aggregated create, `IAudioProcessingObject`, `IAudioSystemEffects` found) but the
+     engine then asked for `IAudioSystemEffects3`, which was missing (D-29, now implemented).
+     The third test made `audiodg.exe` crash in its own `CSystemEffectWrapper::QIInternal`
+     right after our `E_NOINTERFACE` for `IAudioProcessingObjectNotifications` (D-30, now
+     implemented), but the crash stayed. Disassembly showed that the engine's wrapper relies on
+     full COM aggregation (interface pointers delegating AddRef/Release/QI to the outer
+     object); `aggregate.rs` was rewritten that way (D-31). The fourth test worked: no crash, the engine locked the APO at 48 kHz stereo
+     float32 and ran it for two listening sessions (6096 and 1191 blocks in `apo.log`), the
+     owner heard the -12 dB, and `unregister-apo.ps1` made the engine release it cleanly
+     (`UnlockForProcess`, object destroyed). Loading and processing in `audiodg` work (D-32).
+     A restart of `audiosrv` with the APO registered also works: the new `audiodg` loads the
+     DLL on its own and locks it again, no crash (step 3 **done**).
+  4. Panic test with the `fault-injection` feature - **done**: `FAULT_AFTER_BLOCKS` = 1000, the
+     effect panicked about 10 s after the lock; the owner heard the volume go up to the
+     unprocessed level without a gap, `apo.log` shows `UnlockForProcess after 3337 blocks,
+     processor mode Faulted`, and no `audiodg` crash (D-33). The normal DLL was rebuilt
+     afterwards.
 - **Open questions:** the UI framework, the licence and the config format are decided later.
 - **Known gap from M1:** silence still costs as much as sound (no skip yet); planned in M3.
 

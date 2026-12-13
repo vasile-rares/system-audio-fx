@@ -47,7 +47,14 @@ pub struct Processor {
     unsupported: bool,
     /// Sticky; atomic so any thread can read it without a lock.
     faulted: AtomicBool,
+    /// Blocks left before the injected panic (M2 step 4); only in `fault-injection` builds.
+    #[cfg(feature = "fault-injection")]
+    blocks_until_panic: u32,
 }
+
+/// With `fault-injection`, the effect panics on the block after this many (about 10 s).
+#[cfg(feature = "fault-injection")]
+pub const FAULT_AFTER_BLOCKS: u32 = 1_000;
 
 impl fmt::Debug for Processor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -64,6 +71,8 @@ impl Processor {
             config: None,
             unsupported: false,
             faulted: AtomicBool::new(false),
+            #[cfg(feature = "fault-injection")]
+            blocks_until_panic: FAULT_AFTER_BLOCKS,
         }
     }
 
@@ -111,8 +120,17 @@ impl Processor {
         let Some(config) = self.config else {
             return;
         };
+        #[cfg(feature = "fault-injection")]
+        let inject = {
+            self.blocks_until_panic = self.blocks_until_panic.saturating_sub(1);
+            self.blocks_until_panic == 0
+        };
         let effect = &mut self.effect;
         let outcome = catch_unwind(AssertUnwindSafe(|| {
+            #[cfg(feature = "fault-injection")]
+            if inject {
+                panic!("fault injection: deliberate panic in the effect");
+            }
             if let Ok(mut buf) = AudioBuffer::new(samples, config.channels) {
                 effect.process(&mut buf);
             }
@@ -120,6 +138,11 @@ impl Processor {
         if outcome.is_err() {
             self.faulted.store(true, Ordering::Relaxed);
         }
+    }
+
+    /// For the COM layer: something outside the effect went wrong (a panic in the glue).
+    pub fn mark_faulted(&self) {
+        self.faulted.store(true, Ordering::Relaxed);
     }
 
     /// Latency in frames to report to Windows.
@@ -290,6 +313,22 @@ mod tests {
         p.configure(STEREO_48K);
         p.process(&mut [0.0_f32; 2]);
         assert_eq!(p.configure(STEREO_48K), Mode::Faulted);
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[test]
+    fn the_injected_panic_leaves_bypass_behind() {
+        let mut p = active_processor();
+        let mut block = [0.5_f32; 4];
+        for _ in 0..FAULT_AFTER_BLOCKS - 1 {
+            p.process(&mut block);
+        }
+        assert_eq!(p.mode(), Mode::Active);
+        p.process(&mut block);
+        assert_eq!(p.mode(), Mode::Faulted);
+        let mut after = [0.5_f32; 4];
+        p.process(&mut after);
+        assert_eq!(after, [0.5; 4], "bypass leaves the block untouched");
     }
 
     #[test]

@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M2 step 1 (`sfx-apo` `processor`). Everything below marked "exists" is in `crates/`.
+Last updated: M2 step 2 (`sfx-apo` COM objects and DLL exports). Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -20,6 +20,9 @@ Last updated: M2 step 1 (`sfx-apo` `processor`). Everything below marked "exists
                        config file (ProgramData) ◄── writes ── Tray service ◄─ named pipe ─► Interface
  Install service (SYSTEM) ──► registers the APO, repairs it after driver updates
 ```
+
+Until the install service exists (M5), PowerShell scripts in [scripts/](../scripts/) do its job
+by hand for one endpoint: register, undo and check the APO (D-23).
 
 Four processes, each with one job (design principle 4):
 
@@ -50,7 +53,7 @@ Dependencies point downwards: a crate only knows the ones below it.
 | [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind`, `SmoothedValue` exist (M1) |
 | [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); depends on `sfx-dsp`; graph and config planned |
 | [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with a JSON EQ preset, offline | exists (M1); binary + library, uses `sfx-engine`; runs preamp, EQ, balance |
-| [sfx-apo](../crates/sfx-apo/) | the APO: COM glue and panic boundary | M2 in progress: `processor` exists (safe: format check, `Preamp`, panic caught, sticky bypass); `com` and `dll` planned; depends on `sfx-engine` |
+| [sfx-apo](../crates/sfx-apo/) | the APO: COM glue and panic boundary | M2 in progress: `processor` (safe: format check, `Preamp` -12 dB, panic caught, sticky bypass), `com` (the four APO interfaces, unsafe), `aggregate` (a full aggregable COM object: inner `IUnknown` plus delegating interface slots, which `audiodg` requires, D-28/D-31) and `dll` (`DllGetClassObject`, `DllCanUnloadNow`) exist; depends on `sfx-engine` and `windows`; `build.rs` + `sfx_apo.rc` embed a VERSIONINFO resource into the DLL; registered by `scripts/` on one endpoint for the spike (slot EFX, SFX or MFX, `-Slot`); `audiodg` loads it and processes audio in the MFX slot, survives an `audiosrv` restart and a panic in the effect (bypass) (D-27, D-31..D-33); the EFX slot is never run on this PC |
 | `sfx-ipc` | shared memory layout, pipe protocol | planned (M4) |
 | `sfx-tray` | tray service | planned (M4) |
 | `sfx-install-service` | SYSTEM service | planned (M5) |

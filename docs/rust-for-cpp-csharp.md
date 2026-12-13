@@ -159,7 +159,45 @@ checks off; it marks the places where *you* guarantee the rules. The goal is to 
 thin layer (the APO crate) and expose safe functions to the rest of the code. The `windows`
 crate generates Rust bindings for COM interfaces, similar to C++/WinRT.
 
+### COM in Rust: `#[implement]`, raw pointers, `unsafe impl Sync` (M2)
+
+- `#[implement(IFoo, IBar)] struct Apo { .. }` generates the COM plumbing (vtables,
+  `QueryInterface`, reference counting) around a normal struct, like ATL's
+  `CComObjectRootEx` in C++. You then write `impl IFoo_Impl for Apo_Impl` with one method per
+  COM method; `Apo_Impl` is the generated wrapper that holds your struct. Methods take `&self`
+  (COM has no `&mut`), return `Result<T>` where C++ would return an `HRESULT` plus an out
+  parameter, and the `windows` crate converts between the two.
+- Reference counting is automatic: cloning an interface (`.clone()`) is `AddRef`, dropping it
+  is `Release`; when the count hits zero the struct is dropped (our `Drop` impl).
+- A raw pointer (`*const T`, `*mut T`) is a C pointer: reading it needs `unsafe`, and every
+  `unsafe` block carries a `// SAFETY:` comment naming who guarantees what. `&*ptr` turns a
+  pointer you have checked for null into a normal reference.
+- COM objects must be `Send + Sync`. Interior mutability through `&self` normally needs a
+  `Mutex` (C#: `lock`); where a lock is forbidden we wrap `UnsafeCell` in our own type and
+  write `unsafe impl Sync`, which means "the compiler cannot prove it, I guarantee it" (here:
+  the APO threading contract). Wrong guarantees are undefined behaviour, so it stays rare and
+  commented.
+- `extern "system"` is the Windows calling convention; `#[unsafe(no_mangle)]` keeps the
+  function name as written so `GetProcAddress` finds it.
+- **Aggregation** (`aggregate.rs`): the audio engine creates an APO with `pUnkOuter` set, i.e.
+  "you live inside my object". The factory then returns a separate `IUnknown` (the C++
+  `INonDelegatingUnknown` of ATL's `CComAggObject`) and the outer object forwards `QueryInterface`
+  to it. `#[implement]` cannot do that, so the object is written by hand: a `#[repr(C)]` struct
+  whose first field is a pointer to a static vtable (`IUnknown_Vtbl`, three `extern "system"`
+  functions). Complete aggregation needs one such pointer per interface: a `Slot` struct
+  (`#[repr(C)]`: vtable pointer first, then a back pointer to the whole object) is what COM
+  sees as "the interface pointer", like the sub-objects of a C++ class with multiple
+  inheritance; the slot's `QueryInterface`/`AddRef`/`Release` call the *outer* object and its
+  other methods forward to the real `Apo`. The forwarding functions are generated with
+  `macro_rules! forward` (a pattern-matching macro, like a C++ template/preprocessor macro but
+  checked by the compiler). `Box::into_raw` hands ownership to COM (like `new` without a `delete`); the last
+  `Release` does `Box::from_raw` to take it back and drop it, the Rust form of `delete this`.
+
 ### Panics, `catch_unwind` and `cdylib` (M2)
+
+- **Cargo features** are compile-time switches (C++: `#ifdef`/`-D`, C#: `#if` symbols). Code
+  under `#[cfg(feature = "fault-injection")]` does not exist in a normal build, so the test
+  panic cannot ship by accident. Turn it on with `cargo build --features fault-injection`.
 
 - A **panic** is Rust's unrecoverable error (a failed `assert!`, an index out of range, an
   `unwrap` on `None`). By default it *unwinds* the stack like a C++ exception, running `Drop`

@@ -170,6 +170,165 @@ the Cargo feature `fault-injection`, off by default, so test code never ships. L
 file logging waits for the ProgramData permissions in M3. Known gap: the block in which a panic
 happens is left half processed; NaN and clipping detection are M3.
 
+### D-22 · APO COM details found while building M2 step 2
+Three choices that the plan did not cover. (1) A format we cannot process is refused in
+`IsInputFormatSupported` / `IsOutputFormatSupported` (`APOERR_FORMAT_NOT_SUPPORTED`), so
+Windows itself leaves our APO out of the chain; the pass-through in `Processor` is the second
+line of defence for a format that slips through `LockForProcess`. We never suggest another
+format. (2) The APO's mutable state sits in an `UnsafeCell` wrapped in a `SharedCell` that is
+`unsafe impl Sync`: COM objects must be `Send + Sync`, and a `Mutex` is forbidden on the
+audio thread; the safety argument is the APO contract that Windows never runs `APOProcess`
+together with `LockForProcess`. Rejected: `Mutex` (a lock in `APOProcess`) and an atomic
+swap of the whole state (more machinery than a spike needs). (3) Silent blocks
+(`BUFFER_SILENT`) are passed on flagged silent without touching the buffer, which also gives
+the "skip silence" saving for free; the block is clamped to the `u32MaxFrameCount` promised
+at lock time, so a lying host cannot make us write out of bounds. Tested in-process through
+the real COM interfaces (`crates/sfx-apo/tests`) and once against the built DLL with Python
+`ctypes`; `CoCreateInstance` itself needs the registry, so it waits for step 3.
+
+### D-23 · Registration scripts: what the registry needs, and how they stay safe
+Read from this machine and from Equalizer APO's own registration (facts only, no code
+copied). An EFX APO needs: the COM class (`HKLM\SOFTWARE\Classes\CLSID\{clsid}\InprocServer32`,
+`ThreadingModel=Both`), its description (`...\AudioEngine\AudioProcessingObjects\{clsid}`,
+`Flags=13` = in place + same sample rate + same sample size, one interface
+`IAudioProcessingObject`), and on the endpoint's `FxProperties` two values:
+`{d04e05a6-...},7` = the CLSID (`PKEY_FX_EndpointEffectClsid`) and `{d3993a3f-...},7` = the
+default processing mode (`REG_MULTI_SZ`). `Administrators` already has `SetValue` on
+`FxProperties`, so the scripts change **no ownership and no ACL**. `GetRegistrationProperties`
+returns the same flags and interface list as the registry (`REGISTRATION_FLAGS` in `com.rs`).
+Safety: `register-apo.ps1` refuses an endpoint that already has another EFX (never replaces or
+chains, that is M5), writes a backup (`reg export` plus a JSON of the original values) to
+`%ProgramData%\system-audio-fx\backup` before changing anything, rolls back on any error, and
+always starts the audio service again; `-DryRun` runs every check without admin rights;
+`unregister-apo.ps1` restores from the newest backup. The target is the A2DP endpoint of the
+owner's AirPods (the call profile "Headset" is a different endpoint and is left alone).
+Rejected: taking ownership of the key (not needed, riskier).
+
+### D-24 · The APO also logs to a file in the spike (extends D-21)
+The first run on the AirPods endpoint registered fine but the sound did not change and
+`check-apo.ps1` found no `sfx_apo.dll` in `audiodg.exe`; nothing outside told us whether
+Windows had loaded the DLL, refused a format or never asked. D-21 had chosen
+`OutputDebugStringW` only. Now every lifecycle step (`DllGetClassObject`, `CreateInstance`,
+`Initialize`, each format check with the format and the verdict, `LockForProcess`,
+`UnlockForProcess`, `Drop`, plus a block counter) goes to the debugger **and** to
+`%ProgramData%\system-audio-fx\logs\apo.log` (cut at 512 KB). Needs no extra tool, unlike
+DebugView. Permissions: `register-apo.ps1` creates that one folder and grants LOCAL SERVICE
+(`S-1-5-19`) Modify on it; the APO never creates folders and ignores write errors. Still no
+logging in `APOProcess`. Rejected: a DebugView-only workflow (a download for the owner, and
+the capture must run elevated with "Capture Global Win32"); a log under the user profile
+(LocalService cannot see it). The general log design (levels, rotation) stays an M3 job.
+
+### D-25 · First finding of M2: `audiodg` finds our APO but looks for the DLL by bare name
+A Process Monitor capture around a restart of the audio service (`scripts/trace-apo.ps1`)
+shows, for `AUDIODG.EXE` on build 26300: it reads our EFX value on the endpoint, opens
+`HKCR\CLSID\{ours}` and `InprocServer32`, reads the full path `C:\Program Files\system-audio-fx\
+sfx_apo.dll` - and then never opens that path. It only probes the bare name `sfx_apo.dll` in
+`C:\Windows\System32`, `C:\Windows\System`, `C:\Windows` and every `PATH` folder, finds
+nothing and gives up (no log file, no `DllGetClassObject`). So the registration is correct and
+Windows does ask for the APO; the load step is what differs from what we assumed. Equalizer
+APO is also unsigned and registers a full path, so this may be new behaviour of this Windows
+build (its values also disappeared from the Speakers endpoint without our touching them);
+not proven. Next experiment (diagnostic, reversible): `register-apo.ps1 -InstallInSystem32`
+puts the DLL where a by-name search finds it. If it then loads, the rule is "found by name in
+the system search path", and we decide how a real installer should meet it; if not, we read
+the next trace. Not decided: whether System32 is acceptable beyond this experiment.
+
+### D-26 · Second finding: unsigned APOs do load; ours is mapped read-only and dropped
+Trace 2 (DLL in `System32`): `audiodg` finds the DLL at the first probe, opens it with
+Generic Read/Execute, creates a section with `PAGE_READONLY`, reads the headers, the Load
+Config/Debug area and `.reloc`, closes it, and never logs a `Load Image`. Differential trace
+with Equalizer APO on the same endpoint (`trace-apo.ps1 -Pattern ... -Name eapo`): its DLL
+(also `NotSigned`) is mapped with `PAGE_EXECUTE` and gets `Load Image` plus its dependencies.
+So Windows does not refuse unsigned third-party APOs on this build (the signing experiment
+is not needed for now); the problem is specific to our DLL. The only structural difference
+in the PE headers is that ours has no `.rsrc`/VERSIONINFO. Next experiment: `build.rs` +
+`sfx_apo.rc` embed a version resource (`embed-resource`, only into the cdylib). If it still
+does not load, read the call stack of the `CreateFileMapping` event in Procmon.
+Rejected for now: self-signed certificate (adds machine trust, no evidence it is needed).
+
+### D-27 · The VERSIONINFO fixed the load; EFX is not used on this PC, so we try MFX
+With the version resource `audiodg` loads `sfx_apo.dll` (check-apo: LOADED) but only creates one
+probe instance at start-up (as it does for every registered APO) and never calls an interface
+method: no `LockForProcess`, no blocks, no volume change. The registry description matches
+Equalizer APO's and Microsoft's exactly. Evidence on this PC: Equalizer APO (which works here)
+is installed in the SFX (`,5`) and MFX (`,6`) slots, not EFX (`,7`); the Microsoft APOs on all
+endpoints are also SFX/MFX; the only EFX is Windows' own on the Headset (call) endpoint. So
+D-18's "EFX" is replaced by a choice per run: `register-apo.ps1 -Slot Efx|Sfx|Mfx` (default
+Efx), plus `-ReplaceExisting` when the slot holds another APO (the original value goes into the
+backup and `unregister-apo.ps1` restores it). First try: **MFX**, the post-mix slot of the
+DEFAULT mode, which is where Equalizer APO puts its post-mix part. Rejected: SFX first (it
+processes each stream before the mix, not the final sound).
+
+### D-28 · The engine creates effect APOs with COM aggregation; refusing it kills the endpoint
+First MFX test: no audio at all on the device (YouTube "audio renderer error", Media Player
+0x80040110 = `CLASS_E_NOAGGREGATION`); `unregister-apo.ps1` restored everything. The log showed
+`audiodg` calling `CreateInstance(outer, IID_IUnknown)` about 80 times a second: our factory
+refused any `pUnkOuter`, and the engine treats a failed effect as fatal and retries in a loop.
+Our own test `factory_rejects_aggregation` had codified the wrong assumption. Fix:
+`aggregate.rs` is a hand-written COM object that is the "inner" non-delegating
+`IUnknown`. Aggregation with any other IID is still refused, as COM requires. First version: the
+interface pointers were the `Apo`'s own (a shortcut) - this was wrong, see D-31. Lesson: a creation failure
+takes the whole endpoint down, so every real test keeps `unregister-apo.ps1` at hand.
+
+### D-29 · The engine also requires `IAudioSystemEffects3` on an effect APO
+Second MFX test (with aggregation): audio failed again ("audio renderer error", 0xC00D...), undone
+with `unregister-apo.ps1`. The log showed, per instance: aggregated create, `QueryInterface`
+for `IAudioProcessingObject` (ok), `IAudioSystemEffects` (ok), then `IAudioSystemEffects3`
+(`C58B31CD-...`, `E_NOINTERFACE`), then the object is released and the stream fails. The APO
+now implements `IAudioSystemEffects2` and `3` instead of the bare `IAudioSystemEffects`; both
+effect lists are empty (we expose nothing the user can switch), `SetAudioSystemEffectState`
+returns `E_NOTIMPL`. Rejected: guessing further interfaces up front; the log prints every
+`QueryInterface` the engine makes, so the next missing one is visible in one test.
+
+### D-30 · `audiodg.exe` crashes after the notifications interface is refused
+Third MFX test: `audiodg.exe` itself crashed (access violation `0xc0000005`, fault offset
+`0x2bf80`, Application log event 1000) about once per second. The log of each process ended
+with `QueryInterface 56B0C76F-...` (`IAudioProcessingObjectNotifications`, `E_NOINTERFACE`),
+`aggregate released`, `Initialize`. Resolving the offset with the public `AudioDG.pdb` (from
+the Microsoft symbol server) gave `CSystemEffectWrapper::QIInternal`, and its disassembly reads
+`m_pUnkInner->QueryInterface(...)` from a null `m_pUnkInner`: the engine's own aggregating wrapper
+drops its inner object when that QI fails, then keeps using it. The APO now implements
+`IAudioProcessingObjectNotifications` with an empty registration list (needs the `windows`
+feature `Win32_UI_Shell_PropertiesSystem`). Not proven that this is the last missing piece.
+Tooling note: the offset-to-name step is a throwaway program outside the repo (`pdb` crate);
+a debugger or crash dump would be the proper tool if this keeps happening.
+
+### D-31 · Aggregation must be complete: interface pointers delegate to the outer object
+Fourth MFX test: the Notifications QI now succeeded but `audiodg.exe` still crashed at the same
+offset (`0x2bf80`, `CSystemEffectWrapper::QIInternal`). Disassembling `Init`, `NDRelease` and
+the destructor (public `AudioDG.pdb`) showed the real cause: the wrapper `CoCreateInstance`s us
+with itself as outer, stores interface pointers it gets from our inner `IUnknown`, and releases
+its own (outer) reference after each QI, relying on those pointers' `AddRef` to count on the
+outer object, as COM aggregation requires. Ours counted on the `Apo`, so the wrapper's count hit
+zero early, it destroyed itself, set `m_pUnkInner` to null and the engine kept using it.
+So D-30's refusal of Notifications was a symptom, not the cause. Fix: `aggregate.rs` is now a
+full hand-written aggregable object: one slot (pointer to a static vtable + back pointer) per
+interface; `QueryInterface`/`AddRef`/`Release` of every slot call the outer object, the inner
+`IUnknown` is the only non-delegating one and owns the object (`refs`); other methods forward to
+the `Apo`. Outer null = not aggregated (inner then is also the outer). Rejected: `#[implement]`
+(no aggregation hook in `windows` 0.101) and keeping the shortcut (proven to crash). Tests use
+the class factory as a stand-in outer: it can only be checked that interface pointers do not
+answer for the inner object; the real proof is `audiodg`.
+
+### D-32 · The spike works in the MFX slot: go for loading and processing
+Fourth MFX test (after D-31): no `audiodg` crash, `LockForProcess` at 48 kHz / 2 ch / float32,
+6096 and 1191 `APOProcess` blocks in two sessions, the owner heard the -12 dB, and unregistering
+made the engine release the APO cleanly. What it took: DLL in `System32` with a VERSIONINFO
+resource (D-25..D-27), the MFX slot (EFX is never run on this PC), full COM aggregation
+(D-28, D-31), `IAudioSystemEffects3` and `IAudioProcessingObjectNotifications` (D-29, D-30).
+Open: `audiosrv` restart, the panic test, and whether the product uses MFX or SFX (Equalizer
+APO uses both; decide in M3 with the owner). Rejected: continuing in the EFX slot.
+
+### D-33 · Panic test: one injected panic about 10 s after the lock
+`fault-injection` (off by default) makes `Processor::process` panic once, on block 1000
+(`FAULT_AFTER_BLOCKS`, about 10 s of audio), inside the same `catch_unwind` as the real effect;
+the processor then stays in `Faulted` (bypass) until the instance is recreated. `UnlockForProcess`
+now logs the processor mode so the log proves it. Rejected: a trigger file or registry flag
+(more code in the APO for a one-off test) and a panic on the first block (hides whether the
+sound was running before). Result: the owner heard the volume rise to the unprocessed level
+after 10 s, `apo.log` logged mode `Faulted` after 3337 blocks, no `audiodg` crash. The DLL for the test is built with
+`cargo build -p sfx-apo --features fault-injection` and must never stay installed.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.
