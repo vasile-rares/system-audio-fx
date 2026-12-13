@@ -5,7 +5,8 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M2 step 2 (`sfx-apo` COM objects and DLL exports). Everything below marked "exists" is in `crates/`.
+Last updated: M3 step 1 (config, `Graph` and compiler in `sfx-engine`; `sfx-wav-cli` on the
+engine's config). Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -51,8 +52,8 @@ Dependencies point downwards: a crate only knows the ones below it.
 | Crate | Purpose | Status |
 |-------|---------|--------|
 | [sfx-dsp](../crates/sfx-dsp/) | DSP building blocks; no Windows code | `Biquad`, `Coefficients`, `FilterKind`, `SmoothedValue` exist (M1) |
-| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); depends on `sfx-dsp`; graph and config planned |
-| [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with a JSON EQ preset, offline | exists (M1); binary + library, uses `sfx-engine`; runs preamp, EQ, balance |
+| [sfx-engine](../crates/sfx-engine/) | `Effect` trait, effect graph, configuration | `Effect`, `AudioBuffer`, `StreamConfig`, `ParamInfo`, `ParametricEq`, `Preamp`, `Balance` exist (M1); M3 step 1 added `Config` (JSON `version` 1: `headroom` + `chain` of `preamp`/`eq`/`balance`, parsed with `serde`, errors with `thiserror`), `Graph` (prepared chain) and `Config::compile` (limits values, drops neutral nodes, adds automatic headroom, merges preamps; D-35..D-37); depends on `sfx-dsp`, `serde`, `serde_json`, `thiserror`; still no file or Windows code; runner (swap, crossfade, bypass, silence) planned (M3 step 2) |
+| [sfx-wav-cli](../crates/sfx-wav-cli/) | process WAV files with the engine's JSON config, offline | exists (M1, config since M3); binary + library, uses `sfx-engine` (`Config::parse` + `compile`), `--config` only |
 | [sfx-apo](../crates/sfx-apo/) | the APO: COM glue and panic boundary | M2 in progress: `processor` (safe: format check, `Preamp` -12 dB, panic caught, sticky bypass), `com` (the four APO interfaces, unsafe), `aggregate` (a full aggregable COM object: inner `IUnknown` plus delegating interface slots, which `audiodg` requires, D-28/D-31) and `dll` (`DllGetClassObject`, `DllCanUnloadNow`) exist; depends on `sfx-engine` and `windows`; `build.rs` + `sfx_apo.rc` embed a VERSIONINFO resource into the DLL; registered by `scripts/` on one endpoint for the spike (slot EFX, SFX or MFX, `-Slot`); `audiodg` loads it and processes audio in the MFX slot, survives an `audiosrv` restart and a panic in the effect (bypass) (D-27, D-31..D-33); the EFX slot is not run on the laptop but works on the desktop (HyperX Cloud 2, D-34) |
 | `sfx-ipc` | shared memory layout, pipe protocol | planned (M4) |
 | `sfx-tray` | tray service | planned (M4) |
@@ -70,8 +71,9 @@ Rules that keep the structure honest:
 
 ## Data flow
 
-- **Source of truth:** the config file on disk (`ProgramData`, own versioned format). The tray
-  service writes it, the engine reads it. If the service dies, audio keeps the last config.
+- **Source of truth:** the config file on disk (`%ProgramData%\system-audio-fx\config\config.json`,
+  JSON `version` 1, D-35). The tray service writes it, the engine reads it. If the service dies,
+  audio keeps the last config. An invalid file is rejected whole and the last good graph stays.
 - **Live parameters and meters:** shared memory, lock-free. The UI never talks to the engine
   directly: UI → tray service (named pipe) → shared memory → engine.
 - **Changing the chain:** the service writes the config and signals; a background thread in
@@ -107,6 +109,6 @@ costs the same as sound, so the "close to zero CPU during silence" target is not
 
 ## Not decided yet
 
-UI framework, config file format details, how external plugins are isolated, licence. The APO
-implementation is decided (D-18). See the
+UI framework, how external plugins are isolated, licence. The APO implementation is decided
+(D-18) and the config format is decided (D-35). See the
 "Open" list in [DECISIONS.md](DECISIONS.md).

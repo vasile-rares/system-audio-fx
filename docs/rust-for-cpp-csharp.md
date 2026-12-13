@@ -292,6 +292,33 @@ bindings need a fixed size); C# 11 has list patterns (`is [var l, var r, ..]`) b
 copy values instead of binding references. This is how `Balance` touches only the first two
 channels of a surround frame.
 
+## Config, a compiler and error types (M3)
+
+- **Two passes over the same text.** `Config::parse` first reads only `{ "version": ... }` into
+  a tiny `struct VersionOnly` (serde ignores fields a struct does not list, unless
+  `deny_unknown_fields`), checks the number, and only then parses the full `Config`. A file from
+  a newer version is then reported as "version 2 is not supported" and not as "unknown field".
+- **`thiserror`**: `#[derive(Error)]` on an enum writes `impl Display` and `impl Error` from
+  the `#[error("...")]` text; `#[from]` also writes `impl From<serde_json::Error>`, which is
+  why `?` turns a JSON error into `ConfigError::Invalid` by itself. Same job as the hand-written
+  `BufferError`, without the boilerplate. Libraries use their own enum (`thiserror`),
+  applications use `anyhow` (C#: a custom exception class vs. a plain `Exception` with a
+  message).
+- **A value that moves into a `Box<dyn Trait>`**: `Stage::into_effect(self)` takes `self` by
+  value, so the `ParametricEq` inside is *moved* into the box, no copy and no clone. The stage
+  is gone afterwards; the compiler stops you from using it again (C++: `std::move` into a
+  `unique_ptr`, but checked).
+- **`matches!(value, Pattern)`** is a one-line `match` that returns `bool`
+  (`matches!(band.kind, BandKind::Peaking | BandKind::LowShelf)`); C# 9: `kind is A or B`.
+- **`let VersionOnly { version } = ...;`** destructures a struct into variables right in the
+  `let`. The `match (merged.last_mut(), stage)` in `merge_preamps` matches **two values at
+  once** as a tuple and reaches into the last list item through a mutable reference
+  (`Some(Stage::Preamp(total)) => *total += gain_db`), which in C# would be a cast plus a null
+  check.
+- **`impl Config { ... }` in another file.** An inherent `impl` block may sit in any module of
+  the same crate, so `config.rs` holds the data and `compile.rs` adds `Config::compile`
+  (C#: a `partial class`, loosely).
+
 ## Benchmarks (M1)
 
 - A file in `benches/` is a program of its own. `[[bench]] name = "effects"` with

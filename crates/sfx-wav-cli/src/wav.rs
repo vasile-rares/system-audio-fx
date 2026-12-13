@@ -2,7 +2,7 @@ use std::io::{Read, Seek, Write};
 
 use anyhow::{Context, Result, bail, ensure};
 use hound::{SampleFormat, WavReader, WavSpec, WavWriter};
-use sfx_engine::{AudioBuffer, Effect, StreamConfig};
+use sfx_engine::{AudioBuffer, Graph, StreamConfig};
 
 /// Frames processed at a time. The file is streamed, so its size does not matter.
 const BLOCK_FRAMES: usize = 512;
@@ -47,21 +47,22 @@ pub fn open<R: Read>(input: R) -> Result<WavReader<R>> {
     WavReader::new(input).context("the input is not a valid WAV file")
 }
 
-/// Runs the audio of `reader` through `effects`, one after the other, and writes the result
-/// to `output` in the same sample format.
+/// Runs the audio of `reader` through `graph` and writes the result to `output` in the same
+/// sample format. The graph must have been prepared for the file's sample rate and channels.
 pub fn process<R: Read, W: Write + Seek>(
     mut reader: WavReader<R>,
     output: W,
-    effects: &mut [Box<dyn Effect>],
+    graph: &mut Graph,
 ) -> Result<Stats> {
     let spec = reader.spec();
     let format = Format::from_spec(&spec)?;
     let channels = usize::from(spec.channels);
     ensure!(channels > 0, "the input has no channels");
 
-    for effect in effects.iter_mut() {
-        effect.prepare(StreamConfig::new(spec.sample_rate, channels));
-    }
+    ensure!(
+        graph.stream() == StreamConfig::new(spec.sample_rate, channels),
+        "the effect chain was built for another sample rate or channel count than the file"
+    );
     let mut writer = WavWriter::new(output, spec).context("cannot start the output WAV")?;
     let mut stats = Stats {
         spec,
@@ -86,9 +87,7 @@ pub fn process<R: Read, W: Write + Seek>(
         );
 
         let mut buf = AudioBuffer::new(&mut block, channels)?;
-        for effect in effects.iter_mut() {
-            effect.process(&mut buf);
-        }
+        graph.process(&mut buf);
 
         stats.frames += (block.len() / channels) as u64;
         write_block(&mut writer, &block, format, &mut stats)?;
@@ -160,7 +159,7 @@ fn quantize(sample: f32, scale: f64, clipped: &mut u64) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sfx_engine::{EqBand, ParametricEq, Preamp};
+    use sfx_engine::{Effect, EqBand, ParametricEq, Preamp};
     use std::f64::consts::PI;
     use std::io::Cursor;
 
@@ -201,10 +200,13 @@ mod tests {
         out.into_inner()
     }
 
-    fn run_chain(wav: &[u8], mut effects: Vec<Box<dyn Effect>>) -> (Vec<u8>, Stats) {
+    fn run_chain(wav: &[u8], effects: Vec<Box<dyn Effect>>) -> (Vec<u8>, Stats) {
         let mut out = Cursor::new(Vec::new());
         let reader = open(Cursor::new(wav)).unwrap();
-        let stats = process(reader, &mut out, &mut effects).unwrap();
+        let spec = reader.spec();
+        let stream = StreamConfig::new(spec.sample_rate, usize::from(spec.channels));
+        let mut graph = Graph::from_effects(effects, stream);
+        let stats = process(reader, &mut out, &mut graph).unwrap();
         (out.into_inner(), stats)
     }
 
@@ -315,8 +317,18 @@ mod tests {
     fn unsupported_formats_are_reported_by_name() {
         let wav = int_wav(spec(1, 8, SampleFormat::Int), &[0_i8, 1, 2]);
         let reader = open(Cursor::new(wav)).unwrap();
-        let err = process(reader, Cursor::new(Vec::new()), &mut []).unwrap_err();
+        let mut graph = Graph::from_effects(Vec::new(), StreamConfig::new(48_000, 1));
+        let err = process(reader, Cursor::new(Vec::new()), &mut graph).unwrap_err();
         assert!(err.to_string().contains("8-bit"), "{err}");
+    }
+
+    #[test]
+    fn a_graph_built_for_another_stream_is_refused() {
+        let wav = float_stereo_wav(&sine(100, 0.5));
+        let reader = open(Cursor::new(wav)).unwrap();
+        let mut graph = Graph::from_effects(Vec::new(), StreamConfig::new(44_100, 2));
+        let err = process(reader, Cursor::new(Vec::new()), &mut graph).unwrap_err();
+        assert!(err.to_string().contains("another sample rate"), "{err}");
     }
 
     #[test]

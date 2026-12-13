@@ -91,7 +91,7 @@ also run the real binary. It streams the file in 512-frame blocks and writes the
 format as it read. Libraries: `hound` (WAV), `serde` + `serde_json` (preset), `clap`
 (arguments), `anyhow` (errors with context in an application crate). The JSON preset format
 is **provisional**: it only has to drive the EQ for now, and the real config format is
-decided in M3 (open decision below). Unknown fields and band types are errors, not ignored,
+decided in M3 (**superseded by D-35 and D-36**: the tool now reads the engine's config). Unknown fields and band types are errors, not ignored,
 and values outside the EQ's ranges are limited with a warning. Alternative rejected:
 reading the whole file into memory (simpler, but long files would not fit).
 
@@ -357,6 +357,85 @@ block count only at `UnlockForProcess`, and the HyperX graph stays open in silen
 needs a service restart or `unregister-apo.ps1`. Rejected: fixing
 MFX as the only slot (it would fail on devices where Windows leaves MFX unused).
 
+### D-35 · M3 config: JSON `version` 1, one `chain`, one file for every endpoint
+Decided with `/grilling` for M3. The file is JSON (`serde_json`, already in the project):
+`{ "version": 1, "headroom": "auto" | "off", "chain": [ {"type": "preamp", "gain_db": 0},
+{"type": "eq", "bands": [...]}, {"type": "balance", "balance": 0.2} ] }`. The order of the list is
+the order of processing; new effects (M7) are new `type`s. The chain is serial only, no branches
+or parallel mixes (nothing in M3 or M7 needs them). One file and one chain serve every APO
+instance; per-device and per-application rules are M4. Location:
+`%ProgramData%\system-audio-fx\config\config.json`; LOCAL SERVICE gets Read and Users get Modify
+on the folder (set by the registration script, by the install service in M5), so the tray
+service can write it as a normal user. An invalid file (syntax, unknown field or `type`, newer
+`version`) is rejected whole: the last good graph keeps running, the error goes to `apo.log`, and
+with no good graph yet the APO stays in bypass (D-03). Values outside the ranges are limited with
+a warning, as in D-14. Rejected: TOML (comments are not worth another dependency, the UI writes
+the file), Equalizer APO `config.txt` import (out of v1), fixed `preamp`/`eq`/`balance` sections
+(fixed order, does not grow to M7), ignoring unknown fields (a typo would silently change the
+sound), a default chain when the file is missing (breaks "no config, no processing"). Settles the
+"Config format" open question and replaces the provisional preset of D-14.
+
+### D-36 · Config parsing and the graph compiler live in `sfx-engine`; I/O stays in `sfx-apo`
+`sfx-engine` gets the `serde` structs, validation and the compiler (`&str` + `StreamConfig` ->
+prepared `Graph` plus warnings), so it still touches no file and no Windows code and the same code
+runs in the APO and in `sfx-wav-cli`. Reading and watching the file, the background thread and
+everything platform-specific stay in `sfx-apo`. `sfx-wav-cli` moves to the same format: `--config`
+replaces `--preset`, and `--gain`, `--balance`, `--no-headroom` are removed because the config
+expresses them (one code path, not two). Rejected: everything in `sfx-apo` (nothing testable
+without COM, no use for the CLI), a new `sfx-config` crate (one more crate for what fits in
+`sfx-engine`), keeping `--preset` next to `--config` (two formats to maintain with no users yet).
+
+### D-37 · Graph compiler: drop neutral nodes, merge preamps, automatic headroom up front
+The compiler runs off the audio thread. Neutral nodes are dropped: preamp at 0 dB, balance at 0,
+an EQ with no bands or only peaking/shelf bands at 0 dB gain (low/high-pass are never neutral; an
+EQ is dropped whole, not band by band, so the band indexes stay stable for live parameters in M4).
+`headroom: auto` measures the peak of the combined curve of all EQ bands in the chain (D-15), puts
+a negative preamp at the front, and adjacent preamps are merged by adding their dB, so the user's
+own first preamp absorbs it; a result of 0 dB is dropped. The user's gain is not compensated, the
+same as `--gain` was. Rejected: an `auto_headroom` flag on the preamp node (no preamp node, no
+protection), manual headroom only (loses D-15), no optimisation in M3 (the roadmap asks for it).
+
+### D-38 · Reload without clicks: polling thread, two `rtrb` queues, 20 ms crossfade
+A background thread started in `LockForProcess` and joined in `UnlockForProcess` checks the config
+file's modified time and size every 500 ms (about 0.5 s delay), reads, compiles and prepares the
+new graph with the stream format of the lock. The audio thread receives it through a lock-free
+`rtrb` queue and sends the old graph back through a second one, so the old graph is freed on the
+background thread. The runner (in `sfx-engine`, testable without Windows) crossfades linearly from
+the old graph to the new one over about 20 ms, running both on a scratch buffer allocated at lock
+time. Latency: the sum is reported at `LockForProcess`; a reload that changes it is applied, logs
+a warning, and the new value is reported at the next lock (no M3 effect has latency). Rejected:
+`ReadDirectoryChangesW` (more `unsafe` and edge cases for 0.5 s gained), an event from the service
+(not there before M4), `arc-swap` (the last `Arc` could be dropped on the audio thread),
+`std::sync::mpsc` (its receiver can free memory), a direct swap (new filters start from zero
+state: a click), copying filter state (breaks when the chain's structure changes).
+
+### D-39 · Audio-thread safety nets: input copy, `MXCSR`, silence rule
+(1) The runner keeps a copy of the input block in a buffer allocated at lock. If the output holds
+NaN, infinity or a sample above 4.0 (+12 dBFS), that block is replaced by the copy, the effects
+are reset, and the chain stays in bypass until the next successful reload; a panic still stays
+sticky until the instance is recreated (D-21). (2) Denormals: `MXCSR` flush-to-zero and
+denormals-are-zero are set at the start of every `APOProcess` and the old value is restored at
+the end, in one small `unsafe` function in `sfx-apo` (x64 only; the thread belongs to `audiodg`,
+so it must not stay changed). (3) Silence: when the input is exact zeros and the output peak is
+below 1e-6 (-120 dB) for two blocks in a row, `process` is skipped and the effects are reset; the
+first non-zero block resumes. A rule on measured level, not on a fixed time, so a long tail (Q
+10 at 20 Hz) is never cut. Rejected: no clipping threshold (the driver clips anyway, but a broken
+chain would go unnoticed), a threshold of 2.0 (loud mastered music plus a boost would trip it), an
+anti-denormal offset in each filter (repeated in every new effect, adds noise), a fixed one
+second of zeros (cuts tails or wastes CPU).
+
+### D-40 · M3 measuring, logging, slot and order of work
+`APOProcess` is timed with `QueryPerformanceCounter` into atomics (sum, maximum, blocks); the
+average, the maximum and the percentage of one core go to `apo.log` at `UnlockForProcess`, never
+from `APOProcess`. `apo.log` lines get a level (`ERROR`, `WARN`, `INFO`), config reloads and
+config errors are logged, and the file rotates to `apo.log.1` at 512 KB. The slot stays chosen
+per endpoint with `-Slot` in the scripts (D-34); automatic choice is M5. Order: (1) config,
+compiler and CLI, (2) runner, (3) APO wiring, (4) real test on the laptop and the desktop. "Done"
+needs: tests that find no sample jump larger than the signal's own slope at a reload, NaN to
+bypass, silence skipping; the owner editing the config while music plays on both PCs; and the CPU
+summary from `apo.log` within 1-2 % of one core. Rejected: a logging crate (a large dependency in
+a DLL inside `audiodg`), fixing one slot (D-34), measuring only with `criterion`.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.
@@ -365,6 +444,5 @@ Decided when the roadmap reaches them; ask the owner first.
 - **Licence:** GPL-3.0, MIT or other. Before the first public release; until then GPL code
   is read-only reference.
 - **External plugins:** in the engine with a watchdog, or in a separate process (M8).
-- **Config format:** own format vs Equalizer APO import (M3).
 - **Noise suppression:** RNNoise vs DeepFilterNet (M9).
 - **Own WASM plugin SDK, ARM64, Windows 10:** later, no date.

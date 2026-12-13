@@ -196,6 +196,22 @@ impl ParametricEq {
         (0.0 - self.peak_gain_db(sample_rate).max(0.0)) as f32
     }
 
+    /// The bands as the EQ accepted them (values already limited to their ranges).
+    pub fn bands(&self) -> &[EqBand] {
+        &self.bands
+    }
+
+    /// True when the EQ changes nothing: no bands, or only peaking and shelf bands at 0 dB.
+    /// A low-pass or high-pass band is never flat.
+    pub fn is_flat(&self) -> bool {
+        self.bands.iter().all(|band| {
+            matches!(
+                band.kind,
+                BandKind::Peaking | BandKind::LowShelf | BandKind::HighShelf
+            ) && band.gain_db == 0.0
+        })
+    }
+
     fn range(which: usize) -> (f32, f32) {
         match which {
             0 => FREQ_RANGE,
@@ -327,6 +343,30 @@ mod tests {
 
     fn gain_db_of(peak: f32, input_amplitude: f32) -> f64 {
         20.0 * f64::from(peak / input_amplitude).log10()
+    }
+
+    #[test]
+    fn is_flat_only_for_bands_that_do_nothing() {
+        assert!(ParametricEq::new(Vec::new()).is_flat());
+        let flat = vec![
+            EqBand::peaking(100.0, 0.0, 1.0),
+            EqBand::low_shelf(80.0, 0.0),
+        ];
+        assert!(ParametricEq::new(flat).is_flat());
+
+        let boosted = vec![
+            EqBand::peaking(100.0, 0.0, 1.0),
+            EqBand::peaking(200.0, 1.0, 1.0),
+        ];
+        assert!(!ParametricEq::new(boosted).is_flat());
+        // A pass filter has no gain setting but still changes the sound.
+        assert!(!ParametricEq::new(vec![EqBand::high_pass(30.0, 0.7)]).is_flat());
+    }
+
+    #[test]
+    fn bands_are_reported_after_limiting() {
+        let eq = ParametricEq::new(vec![EqBand::peaking(1_000.0, 60.0, 1.0)]);
+        assert_eq!(eq.bands()[0].gain_db, 24.0);
     }
 
     #[test]

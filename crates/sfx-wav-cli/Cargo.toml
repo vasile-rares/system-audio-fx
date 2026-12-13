@@ -1,6 +1,6 @@
 [package]
 name = "sfx-wav-cli"
-description = "Offline tool: applies an EQ preset to a WAV file."
+description = "Offline tool: applies an effect chain (the engine's JSON config) to a WAV file."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -10,8 +10,6 @@ repository.workspace = true
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 hound = "3.5.1"
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
 sfx-engine = { path = "../sfx-engine" }
 
 [lints]

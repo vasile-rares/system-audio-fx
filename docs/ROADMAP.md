@@ -16,7 +16,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M0 | Setup | done |
 | M1 | DSP core, offline | done |
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
-| M3 | Engine inside the APO | |
+| M3 | Engine inside the APO | in progress: decided (D-35..D-40), step 1 of 4 done |
 | M4 | Tray service and IPC | |
 | M5 | Install service | |
 | M6 | Interface | |
@@ -84,7 +84,10 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
      unprocessed level without a gap, `apo.log` shows `UnlockForProcess after 3337 blocks,
      processor mode Faulted`, and no `audiodg` crash (D-33). The normal DLL was rebuilt
      afterwards.
-- **Open questions:** the UI framework, the licence and the config format are decided later.
+- **M3 in progress:** decided with `/grilling` (D-35..D-40); step 1 (config, `Graph`, compiler,
+  `sfx-wav-cli --config`) is done, next is step 2, the runner. Steps are listed under M3 below.
+- **Open questions:** the UI framework and the licence are decided later (the config format is
+  decided, D-35).
 - **Known gap from M1:** silence still costs as much as sound (no skip yet); planned in M3.
 
 Updated at the end of every task, together with [ARCHITECTURE.md](ARCHITECTURE.md) and
@@ -147,6 +150,19 @@ Run the M1 effects inside the M2 APO, following the audio-thread rules from §7.
 
 **Done when:** editing the config file changes the sound without clicks or dropouts,
 and the CPU target (1-2 % of one core, typical chain) is met.
+
+Decided with `/grilling` (D-35 to D-40). Steps, each building and passing the checks:
+
+1. **Config, compiler, CLI** (`sfx-engine`, `sfx-wav-cli`): JSON `version` 1 with a `chain`,
+   `Graph`, the compiler (neutral nodes, preamp merge, automatic headroom), `--config` in the tool
+   - **done**: 81 tests in `sfx-engine` (28 new), 12 + 18 in the tool; `--preset`, `--gain`,
+   `--balance` and `--no-headroom` are gone, the two example files use the new format.
+2. **Runner** (`sfx-engine`): graph swap through two `rtrb` queues, 20 ms crossfade, bypass on
+   NaN or a peak above 4.0, silence skipping, all tested without Windows.
+3. **APO wiring** (`sfx-apo`): read and poll the file, background thread, `MXCSR`,
+   `QueryPerformanceCounter` summary, log levels and rotation, ACL in the registration script.
+4. **Real test** on the laptop (MFX) and the desktop (EFX): edit the config while music plays;
+   CPU summary from `apo.log`.
 
 **Rust:** `Arc`, atomics, `Send` / `Sync`, lock-free patterns, avoiding allocation on a
 real-time thread, threads and channels.

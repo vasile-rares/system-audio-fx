@@ -49,14 +49,9 @@ fn write_tone(path: &Path) {
     writer.finalize().unwrap();
 }
 
-fn write_preset(path: &Path, json: &str) {
+fn write_config(path: &Path, json: &str) {
     fs::write(path, json).unwrap();
 }
-
-const GOOD_PRESET: &str = r#"{ "bands": [
-    { "type": "low_shelf", "freq": 100, "gain_db": 3 },
-    { "type": "peaking", "freq": 3000, "gain_db": -2, "q": 1.5 }
-] }"#;
 
 /// A 1 kHz tone at 90 % of full scale, so a +12 dB boost at 1 kHz would clip badly.
 fn write_loud_tone(path: &Path) {
@@ -68,198 +63,6 @@ fn write_loud_tone(path: &Path) {
         writer.write_sample(s).unwrap();
     }
     writer.finalize().unwrap();
-}
-
-const BOOST_PRESET: &str =
-    r#"{ "bands": [ { "type": "peaking", "freq": 1000, "gain_db": 12, "q": 1 } ] }"#;
-
-fn run(args: &[&Path]) -> Output {
-    run_with(args, &[])
-}
-
-fn run_with(args: &[&Path], extra_flags: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_sfx-wav-cli"));
-    command
-        .arg(args[0])
-        .arg(args[1])
-        .arg("--preset")
-        .arg(args[2])
-        .args(extra_flags);
-    command.output().unwrap()
-}
-
-fn stdout(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stdout).into_owned()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
-
-#[test]
-fn processes_a_file_and_keeps_its_format() {
-    let dir = TempDir::new("ok");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(&preset, GOOD_PRESET);
-
-    let result = run(&[&input, &output, &preset]);
-    assert!(result.status.success(), "{}", stderr(&result));
-    assert!(String::from_utf8_lossy(&result.stdout).contains("written"));
-
-    let reader = WavReader::open(&output).unwrap();
-    assert_eq!(reader.spec(), SPEC);
-    assert_eq!(reader.len(), 4_410 * 2);
-}
-
-#[test]
-fn refuses_to_overwrite_the_input() {
-    let dir = TempDir::new("same");
-    let (input, preset) = (dir.path("in.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(&preset, GOOD_PRESET);
-    let before = fs::read(&input).unwrap();
-
-    let result = run(&[&input, &input, &preset]);
-    assert!(!result.status.success());
-    assert!(
-        stderr(&result).contains("different file"),
-        "{}",
-        stderr(&result)
-    );
-    assert_eq!(fs::read(&input).unwrap(), before);
-}
-
-#[test]
-fn a_bad_preset_fails_before_touching_the_output() {
-    let dir = TempDir::new("badpreset");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(&preset, r#"{ "bands": [ { "type": "bell", "freq": 1 } ] }"#);
-
-    let result = run(&[&input, &output, &preset]);
-    assert!(!result.status.success());
-    assert!(
-        stderr(&result).contains("invalid preset"),
-        "{}",
-        stderr(&result)
-    );
-    assert!(!output.exists());
-}
-
-#[test]
-fn a_missing_preset_is_reported() {
-    let dir = TempDir::new("nopreset");
-    let (input, output) = (dir.path("in.wav"), dir.path("out.wav"));
-    write_tone(&input);
-
-    let result = run(&[&input, &output, &dir.path("missing.json")]);
-    assert!(!result.status.success());
-    assert!(
-        stderr(&result).contains("cannot read the preset"),
-        "{}",
-        stderr(&result)
-    );
-}
-
-#[test]
-fn an_input_that_is_not_a_wav_leaves_no_output_behind() {
-    let dir = TempDir::new("notwav");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    fs::write(&input, b"this is not audio").unwrap();
-    write_preset(&preset, GOOD_PRESET);
-
-    let result = run(&[&input, &output, &preset]);
-    assert!(!result.status.success());
-    assert!(
-        stderr(&result).contains("not a valid WAV"),
-        "{}",
-        stderr(&result)
-    );
-    assert!(!output.exists());
-}
-
-#[test]
-fn values_outside_the_ranges_produce_a_warning_but_still_work() {
-    let dir = TempDir::new("warn");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(
-        &preset,
-        r#"{ "bands": [ { "type": "peaking", "freq": 1000, "gain_db": 60 } ] }"#,
-    );
-
-    let result = run(&[&input, &output, &preset]);
-    assert!(result.status.success(), "{}", stderr(&result));
-    assert!(
-        stderr(&result).contains("Band 1 gain"),
-        "{}",
-        stderr(&result)
-    );
-    assert!(output.exists());
-}
-
-#[test]
-fn headroom_is_on_by_default_and_prevents_clipping() {
-    let dir = TempDir::new("headroom");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_loud_tone(&input);
-    write_preset(&preset, BOOST_PRESET);
-
-    let result = run(&[&input, &output, &preset]);
-    assert!(result.status.success(), "{}", stderr(&result));
-    assert!(
-        stdout(&result).contains("preamp: -12.0 dB"),
-        "{}",
-        stdout(&result)
-    );
-    assert!(!stderr(&result).contains("clipped"), "{}", stderr(&result));
-}
-
-#[test]
-fn no_headroom_leaves_the_boost_to_clip() {
-    let dir = TempDir::new("noheadroom");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_loud_tone(&input);
-    write_preset(&preset, BOOST_PRESET);
-
-    let result = run_with(&[&input, &output, &preset], &["--no-headroom"]);
-    assert!(result.status.success(), "{}", stderr(&result));
-    assert!(
-        stdout(&result).contains("preamp: off"),
-        "{}",
-        stdout(&result)
-    );
-    assert!(stderr(&result).contains("clipped"), "{}", stderr(&result));
-}
-
-#[test]
-fn an_eq_that_only_cuts_needs_no_preamp() {
-    let dir = TempDir::new("cutonly");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(
-        &preset,
-        r#"{ "bands": [ { "type": "peaking", "freq": 1000, "gain_db": -6 } ] }"#,
-    );
-
-    let result = run(&[&input, &output, &preset]);
-    assert!(result.status.success(), "{}", stderr(&result));
-    assert!(
-        stdout(&result).contains("preamp: 0.0 dB"),
-        "{}",
-        stdout(&result)
-    );
-}
-
-const EMPTY_PRESET: &str = r#"{ "bands": [] }"#;
-
-fn read_i16(path: &Path) -> Vec<i16> {
-    WavReader::open(path)
-        .unwrap()
-        .samples::<i16>()
-        .map(Result::unwrap)
-        .collect()
 }
 
 fn write_mono_tone(path: &Path) {
@@ -276,22 +79,260 @@ fn write_mono_tone(path: &Path) {
     writer.finalize().unwrap();
 }
 
-#[test]
-fn balance_turns_the_opposite_channel_down() {
-    let dir = TempDir::new("balance");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(&preset, EMPTY_PRESET);
+fn read_i16(path: &Path) -> Vec<i16> {
+    WavReader::open(path)
+        .unwrap()
+        .samples::<i16>()
+        .map(Result::unwrap)
+        .collect()
+}
 
-    let result = run_with(&[&input, &output, &preset], &["--balance", "0.5"]);
+const GOOD_CONFIG: &str = r#"{ "version": 1, "chain": [ { "type": "eq", "bands": [
+    { "type": "low_shelf", "freq": 100, "gain_db": 3 },
+    { "type": "peaking", "freq": 3000, "gain_db": -2, "q": 1.5 }
+] } ] }"#;
+
+const BOOST_12: &str = r#"{ "type": "eq", "bands": [
+    { "type": "peaking", "freq": 1000, "gain_db": 12, "q": 1 } ] }"#;
+
+fn config_with(chain: &[&str], headroom: &str) -> String {
+    format!(
+        r#"{{ "version": 1, "headroom": "{headroom}", "chain": [ {} ] }}"#,
+        chain.join(", ")
+    )
+}
+
+fn run(input: &Path, output: &Path, config: &Path) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_sfx-wav-cli"))
+        .arg(input)
+        .arg(output)
+        .arg("--config")
+        .arg(config)
+        .output()
+        .unwrap()
+}
+
+/// Writes `config`, runs the tool on a stereo tone (`loud` or normal) and returns the output
+/// of the process with the paths used.
+fn run_config(name: &str, config: &str, loud: bool) -> (TempDir, PathBuf, Output) {
+    let dir = TempDir::new(name);
+    let (input, output, path) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("c.json"));
+    if loud {
+        write_loud_tone(&input);
+    } else {
+        write_tone(&input);
+    }
+    write_config(&path, config);
+    let result = run(&input, &output, &path);
+    (dir, output, result)
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn processes_a_file_and_keeps_its_format() {
+    let (_dir, output, result) = run_config("ok", GOOD_CONFIG, false);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(stdout(&result).contains("written"));
+
+    let reader = WavReader::open(&output).unwrap();
+    assert_eq!(reader.spec(), SPEC);
+    assert_eq!(reader.len(), 4_410 * 2);
+}
+
+#[test]
+fn refuses_to_overwrite_the_input() {
+    let dir = TempDir::new("same");
+    let (input, config) = (dir.path("in.wav"), dir.path("c.json"));
+    write_tone(&input);
+    write_config(&config, GOOD_CONFIG);
+    let before = fs::read(&input).unwrap();
+
+    let result = run(&input, &input, &config);
+    assert!(!result.status.success());
+    assert!(
+        stderr(&result).contains("different file"),
+        "{}",
+        stderr(&result)
+    );
+    assert_eq!(fs::read(&input).unwrap(), before);
+}
+
+#[test]
+fn a_bad_config_fails_before_touching_the_output() {
+    for bad in [
+        r#"{ "version": 1, "chain": [ { "type": "reverb" } ] }"#,
+        r#"{ "version": 1, "chain": [], "extra": true }"#,
+        "not json",
+    ] {
+        let (_dir, output, result) = run_config("badconfig", bad, false);
+        assert!(!result.status.success(), "accepted: {bad}");
+        assert!(
+            stderr(&result).contains("invalid config"),
+            "{}",
+            stderr(&result)
+        );
+        assert!(!output.exists());
+    }
+}
+
+#[test]
+fn a_newer_config_version_is_reported_as_such() {
+    let (_dir, output, result) = run_config("version", r#"{ "version": 2, "chain": [] }"#, false);
+    assert!(!result.status.success());
+    assert!(stderr(&result).contains("version 2"), "{}", stderr(&result));
+    assert!(!output.exists());
+}
+
+#[test]
+fn a_missing_config_is_reported() {
+    let dir = TempDir::new("noconfig");
+    let (input, output) = (dir.path("in.wav"), dir.path("out.wav"));
+    write_tone(&input);
+
+    let result = run(&input, &output, &dir.path("missing.json"));
+    assert!(!result.status.success());
+    assert!(
+        stderr(&result).contains("cannot read the config"),
+        "{}",
+        stderr(&result)
+    );
+}
+
+#[test]
+fn an_input_that_is_not_a_wav_leaves_no_output_behind() {
+    let dir = TempDir::new("notwav");
+    let (input, output, config) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("c.json"));
+    fs::write(&input, b"this is not audio").unwrap();
+    write_config(&config, GOOD_CONFIG);
+
+    let result = run(&input, &output, &config);
+    assert!(!result.status.success());
+    assert!(
+        stderr(&result).contains("not a valid WAV"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(!output.exists());
+}
+
+#[test]
+fn the_shipped_example_configs_work() {
+    let dir = TempDir::new("examples");
+    let input = dir.path("in.wav");
+    write_tone(&input);
+    for name in ["example.json", "exaggerated.json"] {
+        let config = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("presets")
+            .join(name);
+        let output = dir.path(&format!("out-{name}.wav"));
+        let result = run(&input, &output, &config);
+        assert!(result.status.success(), "{name}: {}", stderr(&result));
+        assert!(output.exists());
+    }
+}
+
+#[test]
+fn values_outside_the_ranges_produce_a_warning_but_still_work() {
+    let config = config_with(
+        &[r#"{ "type": "eq", "bands": [ { "type": "peaking", "freq": 1000, "gain_db": 60 } ] }"#],
+        "auto",
+    );
+    let (_dir, output, result) = run_config("warn", &config, false);
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(
-        stdout(&result).contains("balance: +0.50"),
+        stderr(&result).contains("chain[0] Band 1 gain"),
+        "{}",
+        stderr(&result)
+    );
+    assert!(output.exists());
+}
+
+#[test]
+fn headroom_is_on_by_default_and_prevents_clipping() {
+    let config = format!(r#"{{ "version": 1, "chain": [ {BOOST_12} ] }}"#);
+    let (_dir, _output, result) = run_config("headroom", &config, true);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("chain: preamp -12.0 dB > eq 1 band"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(
+        stdout(&result).contains("headroom: -12.0 dB"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(!stderr(&result).contains("clipped"), "{}", stderr(&result));
+}
+
+#[test]
+fn headroom_off_leaves_the_boost_to_clip() {
+    let (_dir, _output, result) = run_config("noheadroom", &config_with(&[BOOST_12], "off"), true);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("chain: eq 1 band"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(
+        !stdout(&result).contains("headroom:"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(stderr(&result).contains("clipped"), "{}", stderr(&result));
+}
+
+#[test]
+fn an_eq_that_only_cuts_needs_no_preamp() {
+    let config = config_with(
+        &[r#"{ "type": "eq", "bands": [ { "type": "peaking", "freq": 1000, "gain_db": -6 } ] }"#],
+        "auto",
+    );
+    let (_dir, _output, result) = run_config("cutonly", &config, false);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("chain: eq 1 band"),
+        "{}",
+        stdout(&result)
+    );
+    assert!(
+        !stdout(&result).contains("headroom:"),
+        "{}",
+        stdout(&result)
+    );
+}
+
+#[test]
+fn an_empty_chain_copies_the_audio_unchanged() {
+    let (dir, output, result) = run_config("empty", &config_with(&[], "auto"), false);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("empty chain (bypass)"),
+        "{}",
+        stdout(&result)
+    );
+    assert_eq!(read_i16(&dir.path("in.wav")), read_i16(&output));
+}
+
+#[test]
+fn balance_turns_the_opposite_channel_down() {
+    let config = config_with(&[r#"{ "type": "balance", "balance": 0.5 }"#], "auto");
+    let (dir, output, result) = run_config("balance", &config, false);
+    assert!(result.status.success(), "{}", stderr(&result));
+    assert!(
+        stdout(&result).contains("balance +0.50"),
         "{}",
         stdout(&result)
     );
 
-    let (before, after) = (read_i16(&input), read_i16(&output));
+    let (before, after) = (read_i16(&dir.path("in.wav")), read_i16(&output));
     for (b, a) in before
         .as_chunks::<2>()
         .0
@@ -307,13 +348,9 @@ fn balance_turns_the_opposite_channel_down() {
 }
 
 #[test]
-fn a_negative_balance_works_as_a_separate_argument() {
-    let dir = TempDir::new("balanceneg");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(&preset, EMPTY_PRESET);
-
-    let result = run_with(&[&input, &output, &preset], &["--balance", "-1"]);
+fn a_negative_balance_silences_the_right_channel() {
+    let config = config_with(&[r#"{ "type": "balance", "balance": -1 }"#], "auto");
+    let (_dir, output, result) = run_config("balanceneg", &config, false);
     assert!(result.status.success(), "{}", stderr(&result));
     let after = read_i16(&output);
     let frames = after.as_chunks::<2>().0;
@@ -322,21 +359,17 @@ fn a_negative_balance_works_as_a_separate_argument() {
 }
 
 #[test]
-fn gain_is_added_to_the_preamp() {
-    let dir = TempDir::new("gain");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(&preset, EMPTY_PRESET);
-
-    let result = run_with(&[&input, &output, &preset], &["--gain", "6"]);
+fn a_preamp_changes_the_volume() {
+    let config = config_with(&[r#"{ "type": "preamp", "gain_db": 6 }"#], "auto");
+    let (dir, output, result) = run_config("gain", &config, false);
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(
-        stdout(&result).contains("preamp: 6.0 dB (headroom 0.0 dB, gain +6.0 dB)"),
+        stdout(&result).contains("chain: preamp 6.0 dB"),
         "{}",
         stdout(&result)
     );
     // +6 dB is a factor of 1.995.
-    let (before, after) = (read_i16(&input), read_i16(&output));
+    let (before, after) = (read_i16(&dir.path("in.wav")), read_i16(&output));
     for (b, a) in before.iter().zip(&after) {
         let expected = f64::from(*b) * 1.995_262;
         assert!((f64::from(*a) - expected).abs() <= 2.0, "{b} -> {a}");
@@ -344,17 +377,16 @@ fn gain_is_added_to_the_preamp() {
 }
 
 #[test]
-fn gain_can_win_back_the_headroom() {
-    let dir = TempDir::new("gainback");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_loud_tone(&input);
-    write_preset(&preset, BOOST_PRESET);
-
-    // Headroom is -12 dB; +12 dB of gain puts the preamp back at 0 and the boost clips.
-    let result = run_with(&[&input, &output, &preset], &["--gain", "12"]);
+fn a_preamp_can_win_back_the_headroom() {
+    // Headroom is -12 dB; a +12 dB preamp cancels it, the preamp disappears and the boost clips.
+    let config = config_with(
+        &[r#"{ "type": "preamp", "gain_db": 12 }"#, BOOST_12],
+        "auto",
+    );
+    let (_dir, _output, result) = run_config("gainback", &config, true);
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(
-        stdout(&result).contains("preamp: 0.0 dB (headroom -12.0 dB, gain +12.0 dB)"),
+        stdout(&result).contains("chain: eq 1 band"),
         "{}",
         stdout(&result)
     );
@@ -363,15 +395,14 @@ fn gain_can_win_back_the_headroom() {
 
 #[test]
 fn values_out_of_range_are_limited_with_a_warning() {
-    let dir = TempDir::new("limits");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
-    write_tone(&input);
-    write_preset(&preset, EMPTY_PRESET);
-
-    let result = run_with(
-        &[&input, &output, &preset],
-        &["--balance", "3", "--gain", "100"],
+    let config = config_with(
+        &[
+            r#"{ "type": "balance", "balance": 3 }"#,
+            r#"{ "type": "preamp", "gain_db": 100 }"#,
+        ],
+        "auto",
     );
+    let (_dir, _output, result) = run_config("limits", &config, false);
     assert!(result.status.success(), "{}", stderr(&result));
     let err = stderr(&result);
     assert!(
@@ -379,7 +410,7 @@ fn values_out_of_range_are_limited_with_a_warning() {
         "{err}"
     );
     assert!(
-        err.contains("preamp: 100.0 dB is outside the allowed range, using 24.0 dB"),
+        err.contains("preamp: 100 dB is outside the allowed range, using 24 dB"),
         "{err}"
     );
 }
@@ -387,11 +418,14 @@ fn values_out_of_range_are_limited_with_a_warning() {
 #[test]
 fn balance_on_a_mono_file_warns_that_it_does_nothing() {
     let dir = TempDir::new("mono");
-    let (input, output, preset) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("p.json"));
+    let (input, output, config) = (dir.path("in.wav"), dir.path("out.wav"), dir.path("c.json"));
     write_mono_tone(&input);
-    write_preset(&preset, EMPTY_PRESET);
+    write_config(
+        &config,
+        &config_with(&[r#"{ "type": "balance", "balance": 0.5 }"#], "auto"),
+    );
 
-    let result = run_with(&[&input, &output, &preset], &["--balance", "0.5"]);
+    let result = run(&input, &output, &config);
     assert!(result.status.success(), "{}", stderr(&result));
     assert!(stderr(&result).contains("mono"), "{}", stderr(&result));
     assert_eq!(read_i16(&input), read_i16(&output));
