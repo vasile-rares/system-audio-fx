@@ -1,4 +1,7 @@
-use crate::{AudioBuffer, StreamConfig};
+use sfx_dsp::Coefficients;
+
+use crate::effects::{balance, preamp};
+use crate::{AudioBuffer, EqBand, StreamConfig};
 
 /// Describes one parameter of an effect, for the interface and for validation.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +32,63 @@ impl ParamInfo {
     }
 }
 
+/// A parameter change prepared on the control thread, ready for the audio thread to apply
+/// without allocating or doing any trigonometry (D-47). Small and `Copy`, so it travels through
+/// a lock-free queue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ParamChange {
+    /// The new gain in dB and as a factor.
+    PreampGain { gain_db: f32, linear: f32 },
+    /// The new balance and the factors of the left and right channel.
+    Balance { balance: f32, left: f32, right: f32 },
+    /// The new values of one EQ band and its filter coefficients at the stream's sample rate.
+    EqBand {
+        band: usize,
+        values: EqBand,
+        coefficients: Coefficients,
+    },
+}
+
+impl ParamChange {
+    /// A preamp gain; a value outside the range is limited, NaN becomes 0 dB.
+    pub fn preamp(gain_db: f32) -> Self {
+        let gain_db = preamp::limit_db(gain_db);
+        Self::PreampGain {
+            gain_db,
+            linear: preamp::db_to_linear(gain_db),
+        }
+    }
+
+    /// A balance; a value outside -1..=1 is limited, NaN becomes 0.
+    pub fn balance(balance: f32) -> Self {
+        let balance = balance::limit(balance);
+        let (left, right) = balance::side_gains(balance);
+        Self::Balance {
+            balance,
+            left,
+            right,
+        }
+    }
+
+    /// New values for band `band` of an EQ running at `sample_rate`; each value is limited to
+    /// its range.
+    pub fn eq_band(band: usize, values: EqBand, sample_rate: u32) -> Self {
+        let values = values.sanitized();
+        Self::EqBand {
+            band,
+            values,
+            coefficients: values.coefficients(f64::from(sample_rate)),
+        }
+    }
+}
+
+/// A [`ParamChange`] for the node at `node` in a graph (the index among the graph's effects).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Change {
+    pub node: usize,
+    pub change: ParamChange,
+}
+
 /// The one interface every effect implements, built-in or external.
 ///
 /// Only `process` and `set_param` may be called on the audio thread; they must follow the
@@ -54,6 +114,12 @@ pub trait Effect: Send {
     fn latency_samples(&self) -> usize {
         0
     }
+
+    /// Applies a change prepared on the control thread. Runs on the audio thread: no
+    /// allocation, no locks, no trigonometry. A change meant for another kind of effect, or
+    /// for a band that does not exist, is ignored. Effects without live changes keep this
+    /// default.
+    fn apply_change(&mut self, _change: &ParamChange) {}
 
     /// Processes the block in place.
     fn process(&mut self, buf: &mut AudioBuffer<'_>);

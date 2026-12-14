@@ -41,7 +41,10 @@ settled; decide them when the roadmap reaches them, and ask the owner.
   docs in the repo stay in English.
 - For planning and open decisions, use the global `grilling` skill (`/grilling`): it
   interviews the owner in rounds of numbered questions, each with a recommended answer,
-  before design or architecture work starts.
+  before design or architecture work starts. The owner picks the answers: ask each round with
+  the `AskUserQuestion` tool (2-4 concrete options per question, the recommended one first and
+  marked "(Recommended)", at most 4 questions per call), not as a text list with only a
+  recommended answer. Never treat the recommendation as accepted until the owner chooses.
 - Small, working steps that build and pass the checks, over large unfinished changes.
 - Keep [docs/ROADMAP.md](docs/ROADMAP.md) and [.claude/project.md](.claude/project.md) up to
   date when plans change.

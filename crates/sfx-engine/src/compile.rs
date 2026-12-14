@@ -1,5 +1,8 @@
 use crate::config::{Config, Headroom, Node};
-use crate::{Balance, Effect, EqBand, Graph, ParamInfo, ParametricEq, Preamp, StreamConfig};
+use crate::{
+    Balance, Change, Effect, EqBand, Graph, ParamChange, ParamInfo, ParametricEq, Preamp,
+    StreamConfig,
+};
 
 /// A gain or balance closer to neutral than this counts as neutral.
 const NEUTRAL_EPSILON: f32 = 1e-6;
@@ -19,6 +22,7 @@ pub struct Compiled {
 }
 
 /// A node after its values were limited to their ranges.
+#[derive(Debug, Clone)]
 enum Stage {
     Preamp(f32),
     Eq(ParametricEq),
@@ -54,6 +58,85 @@ impl Stage {
     }
 }
 
+/// The chain a config boils down to for one stream, before any effect is prepared: the
+/// stages that remain after neutral ones were dropped, the headroom added and the preamps
+/// merged. Two plans can be compared to see whether a config change only moves values (and
+/// can be sent as prepared changes) or changes which nodes exist (and needs a new graph).
+#[derive(Debug, Clone)]
+pub(crate) struct Plan {
+    stages: Vec<Stage>,
+    stream: StreamConfig,
+    warnings: Vec<String>,
+    headroom_db: f32,
+    summary: String,
+}
+
+impl Plan {
+    /// Prepares the effects and builds the graph. Not for the audio thread.
+    pub(crate) fn compile(&self) -> Compiled {
+        let effects = self
+            .stages
+            .iter()
+            .cloned()
+            .map(Stage::into_effect)
+            .collect();
+        Compiled {
+            graph: Graph::from_effects(effects, self.stream),
+            warnings: self.warnings.clone(),
+            headroom_db: self.headroom_db,
+            summary: self.summary.clone(),
+        }
+    }
+
+    /// The prepared changes that turn a graph built from `self` into one built from `newer`,
+    /// in node order. `None` when more than values differ (another stream, other nodes, a band
+    /// of another type or another number of bands): then a new graph is needed.
+    pub(crate) fn diff(&self, newer: &Plan) -> Option<Vec<Change>> {
+        if self.stream != newer.stream || self.stages.len() != newer.stages.len() {
+            return None;
+        }
+        let sample_rate = self.stream.sample_rate;
+        let mut changes = Vec::new();
+        for (node, (old, new)) in self.stages.iter().zip(&newer.stages).enumerate() {
+            match (old, new) {
+                (Stage::Preamp(old), Stage::Preamp(new)) => {
+                    if differs(*old, *new) {
+                        changes.push(Change {
+                            node,
+                            change: ParamChange::preamp(*new),
+                        });
+                    }
+                }
+                (Stage::Balance(old), Stage::Balance(new)) => {
+                    if differs(*old, *new) {
+                        changes.push(Change {
+                            node,
+                            change: ParamChange::balance(*new),
+                        });
+                    }
+                }
+                (Stage::Eq(old), Stage::Eq(new)) => {
+                    let (old, new) = (old.bands(), new.bands());
+                    if old.len() != new.len() || old.iter().zip(new).any(|(a, b)| a.kind != b.kind)
+                    {
+                        return None;
+                    }
+                    for (band, (old, new)) in old.iter().zip(new).enumerate() {
+                        if old != new {
+                            changes.push(Change {
+                                node,
+                                change: ParamChange::eq_band(band, *new, sample_rate),
+                            });
+                        }
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(changes)
+    }
+}
+
 impl Config {
     /// Builds the graph for `stream`: limits every value to its range, drops the nodes that
     /// change nothing, adds the automatic headroom, merges neighbouring preamps and prepares
@@ -62,6 +145,11 @@ impl Config {
     /// Not for the audio thread: it allocates and evaluates EQ curves. Run it on a
     /// background thread and hand the result over.
     pub fn compile(&self, stream: StreamConfig) -> Compiled {
+        self.plan(stream).compile()
+    }
+
+    /// Everything `compile` does except preparing the effects.
+    pub(crate) fn plan(&self, stream: StreamConfig) -> Plan {
         let mut warnings = Vec::new();
         let stages = self.stages(stream, &mut warnings);
         let mut stages: Vec<Stage> = stages.into_iter().filter(|s| !s.is_neutral()).collect();
@@ -84,10 +172,10 @@ impl Config {
                 .collect::<Vec<_>>()
                 .join(" > ")
         };
-        let effects = stages.into_iter().map(Stage::into_effect).collect();
 
-        Compiled {
-            graph: Graph::from_effects(effects, stream),
+        Plan {
+            stages,
+            stream,
             warnings,
             headroom_db,
             summary,
@@ -101,7 +189,7 @@ impl Config {
         for (index, node) in self.chain.iter().enumerate() {
             let at = format!("chain[{index}]");
             match node {
-                Node::Preamp { gain_db } => {
+                Node::Preamp { gain_db, .. } => {
                     let accepted = Preamp::new(*gain_db).gain_db();
                     if differs(*gain_db, accepted) {
                         warnings.push(format!(
@@ -111,7 +199,7 @@ impl Config {
                     }
                     stages.push(Stage::Preamp(accepted));
                 }
-                Node::Eq { bands } => {
+                Node::Eq { bands, .. } => {
                     let requested: Vec<EqBand> =
                         bands.iter().map(crate::config::Band::to_eq_band).collect();
                     let eq = ParametricEq::new(requested.clone());
@@ -120,7 +208,7 @@ impl Config {
                     }
                     stages.push(Stage::Eq(eq));
                 }
-                Node::Balance { balance } => {
+                Node::Balance { balance, .. } => {
                     let accepted = Balance::new(*balance).balance();
                     if differs(*balance, accepted) {
                         warnings.push(format!(
@@ -449,5 +537,104 @@ mod tests {
         let a = compile_for(text, StreamConfig::new(44_100, 2)).headroom_db;
         let b = compile_for(text, StreamConfig::new(96_000, 2)).headroom_db;
         assert!(a < 0.0 && b < 0.0, "{a} {b}");
+    }
+
+    // --- plans and what differs between two of them (live parameters, D-47) ---
+
+    fn plan(text: &str) -> Plan {
+        Config::parse(text).unwrap().plan(STEREO_48K)
+    }
+
+    fn one_band(gain_db: f32) -> String {
+        format!(
+            r#"{{ "version": 1, "headroom": "off", "chain": [
+                {{ "type": "preamp", "gain_db": -3 }},
+                {{ "type": "eq", "bands": [
+                    {{ "type": "peaking", "freq": 1000, "gain_db": {gain_db}, "q": 1 }} ] }}
+            ] }}"#
+        )
+    }
+
+    #[test]
+    fn two_equal_plans_differ_in_nothing() {
+        let changes = plan(&one_band(6.0)).diff(&plan(&one_band(6.0)));
+        assert_eq!(changes, Some(Vec::new()));
+    }
+
+    #[test]
+    fn a_new_preamp_gain_is_one_prepared_change_for_that_node() {
+        let older = plan(&one_band(6.0));
+        let newer = plan(&one_band(6.0).replace("-3", "-9"));
+        let changes = older.diff(&newer).unwrap();
+        assert_eq!(
+            changes,
+            [Change {
+                node: 0,
+                change: ParamChange::preamp(-9.0)
+            }]
+        );
+    }
+
+    #[test]
+    fn a_new_band_gain_is_one_prepared_change_with_its_coefficients() {
+        let changes = plan(&one_band(6.0)).diff(&plan(&one_band(3.0))).unwrap();
+        assert_eq!(
+            changes,
+            [Change {
+                node: 1,
+                change: ParamChange::eq_band(0, EqBand::peaking(1_000.0, 3.0, 1.0), 48_000)
+            }]
+        );
+    }
+
+    #[test]
+    fn automatic_headroom_follows_a_live_band_gain() {
+        let text = |gain_db: f32| {
+            format!(
+                r#"{{ "version": 1, "chain": [ {{ "type": "eq", "bands": [
+                    {{ "type": "peaking", "freq": 1000, "gain_db": {gain_db}, "q": 1 }} ] }} ] }}"#
+            )
+        };
+        let changes = plan(&text(12.0)).diff(&plan(&text(6.0))).unwrap();
+        let nodes: Vec<usize> = changes.iter().map(|c| c.node).collect();
+        assert_eq!(nodes, [0, 1], "the headroom preamp and the band");
+        match changes[0].change {
+            ParamChange::PreampGain { gain_db, .. } => {
+                assert!((gain_db + 6.0).abs() < 0.05, "{gain_db}")
+            }
+            other => panic!("not a preamp change: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_change_of_structure_has_no_prepared_changes() {
+        // A band that becomes active changes which nodes exist.
+        let flat = plan(&one_band(0.0));
+        let boosted = plan(&one_band(6.0));
+        assert_eq!(flat.diff(&boosted), None);
+        // More bands.
+        let two = plan(
+            r#"{ "version": 1, "headroom": "off", "chain": [ { "type": "eq", "bands": [
+                { "type": "peaking", "freq": 1000, "gain_db": 6 },
+                { "type": "peaking", "freq": 2000, "gain_db": 6 } ] } ] }"#,
+        );
+        assert_eq!(boosted.diff(&two), None);
+        // Another kind of band in the same place.
+        let shelf = plan(
+            r#"{ "version": 1, "headroom": "off", "chain": [
+                { "type": "preamp", "gain_db": -3 },
+                { "type": "eq", "bands": [ { "type": "low_shelf", "freq": 1000, "gain_db": 6 } ] }
+            ] }"#,
+        );
+        assert_eq!(boosted.diff(&shelf), None);
+    }
+
+    #[test]
+    fn a_plan_compiles_to_the_same_graph_as_the_config_does() {
+        let text = one_band(6.0);
+        let compiled = plan(&text).compile();
+        let direct = compile(&text);
+        assert_eq!(compiled.summary, direct.summary);
+        assert_eq!(compiled.graph.len(), direct.graph.len());
     }
 }

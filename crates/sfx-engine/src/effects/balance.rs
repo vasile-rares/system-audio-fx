@@ -1,6 +1,6 @@
 use sfx_dsp::SmoothedValue;
 
-use crate::{AudioBuffer, Effect, ParamInfo, StreamConfig};
+use crate::{AudioBuffer, Effect, ParamChange, ParamInfo, StreamConfig};
 
 const BALANCE_RANGE: (f32, f32) = (-1.0, 1.0);
 const RAMP_MS: f64 = 10.0;
@@ -42,7 +42,7 @@ impl Balance {
     }
 }
 
-fn limit(balance: f32) -> f32 {
+pub(crate) fn limit(balance: f32) -> f32 {
     if balance.is_finite() {
         balance.clamp(BALANCE_RANGE.0, BALANCE_RANGE.1)
     } else {
@@ -51,7 +51,7 @@ fn limit(balance: f32) -> f32 {
 }
 
 /// The linear gains of the left and the right channel; neither is ever above 1.
-fn side_gains(balance: f32) -> (f32, f32) {
+pub(crate) fn side_gains(balance: f32) -> (f32, f32) {
     (1.0 - balance.max(0.0), 1.0 + balance.min(0.0))
 }
 
@@ -84,6 +84,19 @@ impl Effect for Balance {
         let (left, right) = side_gains(self.balance);
         self.left.set_target(left);
         self.right.set_target(right);
+    }
+
+    fn apply_change(&mut self, change: &ParamChange) {
+        if let ParamChange::Balance {
+            balance,
+            left,
+            right,
+        } = *change
+        {
+            self.balance = balance;
+            self.left.set_target(left);
+            self.right.set_target(right);
+        }
     }
 
     fn process(&mut self, buf: &mut AudioBuffer<'_>) {
@@ -240,5 +253,27 @@ mod tests {
         let mut data = vec![0.0_f32; 500];
         run(&mut effect, &mut data, 2);
         assert!(data.iter().all(|&s| s == 0.0));
+    }
+
+    #[test]
+    fn a_prepared_change_moves_the_balance_with_a_glide() {
+        let mut effect = prepared(0.0);
+        effect.apply_change(&crate::ParamChange::balance(0.5));
+        let mut data = vec![1.0_f32; 2 * 960];
+        run(&mut effect, &mut data, 2);
+        assert!(data[0] > 0.9, "no jump: {}", data[0]);
+        let last = data.len() - 2;
+        assert!((data[last] - 0.5).abs() < 1e-3, "left is halved");
+        assert_eq!(data[last + 1], 1.0, "right is untouched");
+        assert_eq!(effect.balance(), 0.5);
+    }
+
+    #[test]
+    fn a_change_meant_for_another_effect_is_ignored() {
+        let mut effect = prepared(0.0);
+        effect.apply_change(&crate::ParamChange::preamp(-20.0));
+        let mut data = [1.0_f32; 4];
+        run(&mut effect, &mut data, 2);
+        assert_eq!(data, [1.0; 4]);
     }
 }

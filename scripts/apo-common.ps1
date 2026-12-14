@@ -10,6 +10,7 @@ $script:LogDir          = Join-Path $env:ProgramData 'system-audio-fx\logs'
 $script:LogFile         = Join-Path $script:LogDir 'apo.log'
 $script:ConfigDir       = Join-Path $env:ProgramData 'system-audio-fx\config'
 $script:ConfigFile      = Join-Path $script:ConfigDir 'config.json'
+$script:RunDir          = Join-Path $env:ProgramData 'system-audio-fx\run'
 
 $script:RenderRoot      = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\MMDevices\Audio\Render'
 $script:ComKey          = "HKLM:\SOFTWARE\Classes\CLSID\$($script:ApoClsid)"
@@ -153,4 +154,13 @@ function New-ConfigDirectory {
     New-Item -ItemType Directory -Path $script:ConfigDir -Force | Out-Null
     & icacls.exe $script:ConfigDir /grant '*S-1-5-19:(OI)(CI)R' '*S-1-5-32-545:(OI)(CI)M' | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "icacls failed on $script:ConfigDir" }
+}
+
+# The shared-memory folder (D-46): the APO (LOCAL SERVICE, S-1-5-19) creates and writes the
+# memory-mapped file here, the tray (a normal user, S-1-5-32-545 = Users) opens and writes it
+# too, so both get modify. A file made by either side inherits this.
+function New-RunDirectory {
+    New-Item -ItemType Directory -Path $script:RunDir -Force | Out-Null
+    & icacls.exe $script:RunDir /grant '*S-1-5-19:(OI)(CI)M' '*S-1-5-32-545:(OI)(CI)M' | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls failed on $script:RunDir" }
 }

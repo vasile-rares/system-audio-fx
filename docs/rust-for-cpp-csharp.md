@@ -222,6 +222,25 @@ crate generates Rust bindings for COM interfaces, similar to C++/WinRT.
 `#[repr(C)]` gives a struct C layout, needed for shared memory between processes.
 Without it, Rust may reorder fields.
 
+- **A block made only of atomics** (`sfx-ipc`): `AtomicU32` and `AtomicU64` have interior
+  mutability, like `std::atomic<T>` in C++, so you can write them through a shared `&`. That is
+  why two processes can hold a `&SharedBlock` over the same memory without `&mut`. A test
+  checks `size_of` and `align_of`, the Rust version of a `static_assert` on `sizeof`.
+- **A memory-mapped file**: `memmap2::MmapRaw` is `CreateFileMapping` + `MapViewOfFile`, freed
+  by `Drop` like a C# `using`. We get a raw pointer and turn it into `&SharedBlock` in one
+  `unsafe` block whose comment lists the three facts that make it sound (size, alignment,
+  lifetime).
+- **A callback as `impl FnMut(u32, f32)`**: `live.tick(|key, value| moved.push((key, value)))`
+  is a lambda that captures `moved` by mutable reference, like `[&moved](auto k, auto v)` in C++
+  or an `Action<uint, float>` in C#. `impl FnMut` in a parameter is a generic, so the call has
+  no allocation and no virtual call.
+- **An enum that carries data as a message** (`Message::Graph(Graph)` or `Message::Change(..)`):
+  like a `std::variant`. One queue with one type of message keeps the order of a graph and the
+  changes meant for it. `peek()` looks at the front without taking it, so the audio thread can
+  leave a graph in the queue until the fade ends, and still take the changes behind it.
+- **`HashMap<String, Target>`** is `unordered_map` / `Dictionary`; iterating it gives no
+  order, so `Controller::paths` sorts before it returns.
+
 ## Numeric casts with `as` (M1)
 
 `as` between numeric types never panics. Float to integer **saturates**: `-5.0 as u32` is

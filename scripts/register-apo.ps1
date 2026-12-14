@@ -119,6 +119,7 @@ Write-Host "  - endpoint FxProperties  $clsidValue = $script:ApoClsid   ($($slot
 Write-Host "  - endpoint FxProperties  $modesValue = $script:ModeDefault"
 Write-Host '  - a log folder that LOCAL SERVICE may write to (the APO logs its steps there)'
 Write-Host "  - a config folder, $script:ConfigDir (LOCAL SERVICE reads, users may write; put config.json there)"
+Write-Host "  - a shared-memory folder, $script:RunDir (LOCAL SERVICE and users may both write it)"
 Write-Host '  - the Windows Audio service is restarted'
 Write-Host ''
 
@@ -169,6 +170,7 @@ Write-Host "Backup written: $backupDir"
 try {
     New-LogDirectory
     New-ConfigDirectory
+    New-RunDirectory
     Stop-AudioService
 
     Remove-InstalledDll    # from either location, so switching between them leaves one copy

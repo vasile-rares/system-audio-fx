@@ -1,6 +1,6 @@
 use sfx_dsp::SmoothedValue;
 
-use crate::{AudioBuffer, Effect, ParamInfo, StreamConfig};
+use crate::{AudioBuffer, Effect, ParamChange, ParamInfo, StreamConfig};
 
 const GAIN_RANGE: (f32, f32) = (-60.0, 24.0);
 const RAMP_MS: f64 = 10.0;
@@ -21,11 +21,7 @@ pub struct Preamp {
 impl Preamp {
     /// A gain outside the allowed range is limited to it; NaN becomes 0 dB.
     pub fn new(gain_db: f32) -> Self {
-        let gain_db = if gain_db.is_finite() {
-            gain_db.clamp(GAIN_RANGE.0, GAIN_RANGE.1)
-        } else {
-            0.0
-        };
+        let gain_db = limit_db(gain_db);
         Self {
             default_db: gain_db,
             gain_db,
@@ -39,7 +35,15 @@ impl Preamp {
     }
 }
 
-fn db_to_linear(db: f32) -> f32 {
+pub(crate) fn limit_db(gain_db: f32) -> f32 {
+    if gain_db.is_finite() {
+        gain_db.clamp(GAIN_RANGE.0, GAIN_RANGE.1)
+    } else {
+        0.0
+    }
+}
+
+pub(crate) fn db_to_linear(db: f32) -> f32 {
     10.0_f32.powf(db / 20.0)
 }
 
@@ -67,6 +71,13 @@ impl Effect for Preamp {
         }
         self.gain_db = value.clamp(GAIN_RANGE.0, GAIN_RANGE.1);
         self.gain.set_target(db_to_linear(self.gain_db));
+    }
+
+    fn apply_change(&mut self, change: &ParamChange) {
+        if let ParamChange::PreampGain { gain_db, linear } = *change {
+            self.gain_db = gain_db;
+            self.gain.set_target(linear);
+        }
     }
 
     fn process(&mut self, buf: &mut AudioBuffer<'_>) {
@@ -227,5 +238,29 @@ mod tests {
                 tail(&with)
             );
         }
+    }
+
+    #[test]
+    fn a_prepared_change_moves_the_gain_with_a_glide() {
+        let mut preamp = prepared(0.0, 2);
+        preamp.apply_change(&crate::ParamChange::preamp(-6.0206));
+        let mut data = vec![1.0_f32; 2 * 960];
+        run(&mut preamp, &mut data, 2);
+        assert!(data[0] > 0.9, "no jump: {}", data[0]);
+        assert!((data[data.len() - 1] - 0.5).abs() < 1e-3);
+        assert!(
+            data.windows(4).all(|w| w[2] <= w[0] + 1e-6),
+            "falls steadily"
+        );
+        assert!((preamp.gain_db() + 6.0206).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_change_meant_for_another_effect_is_ignored() {
+        let mut preamp = prepared(0.0, 2);
+        preamp.apply_change(&crate::ParamChange::balance(0.5));
+        let mut data = [1.0_f32; 4];
+        run(&mut preamp, &mut data, 2);
+        assert_eq!(data, [1.0; 4]);
     }
 }

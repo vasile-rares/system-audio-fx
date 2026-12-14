@@ -4,6 +4,7 @@
 //! - `engine`: the config file, the thread that watches it and the `Runner` (D-35, D-38).
 //! - `com`: the COM interfaces Windows calls; the only place with real `unsafe`.
 //! - `dll`: the exported entry points (`DllGetClassObject`, `DllCanUnloadNow`).
+//! - `live`: the shared-memory file with the tray: status out, live values in (D-46, D-47).
 //! - `fpu`: flush-to-zero for denormals around each block (a tiny `unsafe` function).
 //! - `timing`: how long the blocks take, summarised in the log.
 //! - `log`: leveled lines to the debugger and to `apo.log`.
@@ -19,6 +20,7 @@ pub mod com;
 pub mod dll;
 pub mod engine;
 mod fpu;
+mod live;
 mod log;
 pub mod paths;
 pub mod processor;

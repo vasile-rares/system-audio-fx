@@ -112,7 +112,9 @@ impl Apo {
         log::debug("APO created");
         Self {
             state: SharedCell(UnsafeCell::new(State {
-                processor: Processor::new(Box::new(EngineEffect::new(paths::config_path()))),
+                processor: Processor::new(Box::new(
+                    EngineEffect::new(paths::config_path()).with_live_file(paths::live_path()),
+                )),
                 channels: 0,
                 max_frames: 0,
             })),

@@ -1,6 +1,6 @@
-mod balance;
+pub(crate) mod balance;
 mod parametric_eq;
-mod preamp;
+pub(crate) mod preamp;
 
 pub use balance::Balance;
 pub use parametric_eq::{BandKind, EqBand, ParametricEq};

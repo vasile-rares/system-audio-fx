@@ -59,6 +59,13 @@ meters/spectrum samples come back through shared memory, so the audio thread nev
 The interface talks only to the service, over a named pipe. Files and shared memory need
 explicit permissions for LocalService.
 
+M4 choices (D-45..D-52, details in [docs/DECISIONS.md](../docs/DECISIONS.md)): one
+memory-mapped file per endpoint under `ProgramData\system-audio-fx\run`; live values are an
+overlay that the tray saves to the config after a short delay; a pipe with JSON lines
+(`tokio`), open only to the current user; one config file per endpoint; presets in the
+engine's own format; application rules match on the exe name and the first rule in the list
+wins (effects still apply to all audio, only the preset changes).
+
 ## Runtime flows (§6)
 
 - Startup: audio engine loads the APO → APO reads config, builds the graph. Tray connects to

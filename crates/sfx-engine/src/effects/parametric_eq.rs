@@ -1,6 +1,6 @@
 use sfx_dsp::{Biquad, Coefficients, FilterKind};
 
-use crate::{AudioBuffer, Effect, ParamInfo, StreamConfig};
+use crate::{AudioBuffer, Effect, ParamChange, ParamInfo, StreamConfig};
 
 const PARAMS_PER_BAND: usize = 3;
 const FREQ_RANGE: (f32, f32) = (20.0, 20_000.0);
@@ -83,7 +83,7 @@ impl EqBand {
 
     /// Limits every value to its allowed range, as `set_param` does. A value that is not a
     /// number falls back to 1 kHz, 0 dB or a Butterworth Q.
-    fn sanitized(self) -> Self {
+    pub(crate) fn sanitized(self) -> Self {
         let limit = |value: f32, (min, max): (f32, f32), fallback: f32| {
             if value.is_finite() {
                 value.clamp(min, max)
@@ -99,7 +99,7 @@ impl EqBand {
         }
     }
 
-    fn coefficients(&self, sample_rate: f64) -> Coefficients {
+    pub(crate) fn coefficients(&self, sample_rate: f64) -> Coefficients {
         let gain_db = f64::from(self.gain_db);
         let q = f64::from(self.q);
         let kind = match self.kind {
@@ -125,7 +125,7 @@ impl EqBand {
 ///
 /// If the buffer's channel count differs from the one given to `prepare` (or `prepare` was
 /// never called), the audio passes through untouched.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ParametricEq {
     bands: Vec<EqBand>,
     /// The starting values, reported as the parameters' defaults.
@@ -282,6 +282,31 @@ impl Effect for ParametricEq {
                 if let Some(biquad) = chain.get_mut(band_index) {
                     biquad.glide_to(target, self.ramp_samples);
                 }
+            }
+        }
+    }
+
+    fn apply_change(&mut self, change: &ParamChange) {
+        let ParamChange::EqBand {
+            band,
+            values,
+            coefficients,
+        } = *change
+        else {
+            return;
+        };
+        // The filter type is fixed when the band is created (D-13).
+        let Some(slot) = self
+            .bands
+            .get_mut(band)
+            .filter(|slot| slot.kind == values.kind)
+        else {
+            return;
+        };
+        *slot = values;
+        for chain in &mut self.channels {
+            if let Some(biquad) = chain.get_mut(band) {
+                biquad.glide_to(coefficients, self.ramp_samples);
             }
         }
     }
@@ -621,5 +646,26 @@ mod tests {
         let mut data = interleave(&sine(1_000.0, 480, 0.5), 2);
         let mut buf = AudioBuffer::new(&mut data, 2).unwrap();
         fx.process(&mut buf);
+    }
+
+    #[test]
+    fn a_prepared_band_change_glides_to_the_new_response() {
+        let mut eq = eq(vec![EqBand::peaking(1_000.0, 0.0, 1.0)], 2);
+        let change = crate::ParamChange::eq_band(0, EqBand::peaking(1_000.0, 6.0, 1.0), SR);
+        eq.apply_change(&change);
+        let mut data = interleave(&sine(1_000.0, 9_600, 0.1), 2);
+        run(&mut eq, &mut data, 2);
+        let gain = gain_db_of(peak_of_channel0(&data, 2, 480), 0.1);
+        assert!((gain - 6.0).abs() < 0.2, "{gain} dB");
+        assert_eq!(eq.bands()[0].gain_db, 6.0);
+    }
+
+    #[test]
+    fn a_band_change_that_does_not_fit_is_ignored() {
+        let mut eq = eq(vec![EqBand::peaking(1_000.0, 0.0, 1.0)], 2);
+        let change = crate::ParamChange::eq_band(5, EqBand::peaking(1_000.0, 6.0, 1.0), SR);
+        eq.apply_change(&change);
+        eq.apply_change(&crate::ParamChange::preamp(-6.0));
+        assert_eq!(eq.bands()[0].gain_db, 0.0);
     }
 }

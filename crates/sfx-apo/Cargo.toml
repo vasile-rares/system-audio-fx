@@ -17,6 +17,7 @@ fault-injection = []
 
 [dependencies]
 sfx-engine = { path = "../sfx-engine" }
+sfx-ipc = { path = "../sfx-ipc" }
 # The `#[implement]` macro expands to code that names this crate directly.
 windows-core = "0.101"
 windows = { version = "0.101", features = [

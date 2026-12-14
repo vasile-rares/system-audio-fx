@@ -363,7 +363,7 @@ Decided with `/grilling` for M3. The file is JSON (`serde_json`, already in the 
 {"type": "eq", "bands": [...]}, {"type": "balance", "balance": 0.2} ] }`. The order of the list is
 the order of processing; new effects (M7) are new `type`s. The chain is serial only, no branches
 or parallel mixes (nothing in M3 or M7 needs them). One file and one chain serve every APO
-instance; per-device and per-application rules are M4. Location:
+instance (extended by D-49: a file per endpoint overrides it; rules are M4, D-49..D-51). Location:
 `%ProgramData%\system-audio-fx\config\config.json`; LOCAL SERVICE gets Read and Users get Modify
 on the folder (set by the registration script, by the install service in M5), so the tray
 service can write it as a normal user. An invalid file (syntax, unknown field or `type`, newer
@@ -508,6 +508,166 @@ and a cold cache inside `audiodg`, not the filters. The owner chose to close M3 
 (MFX) run: the same engine ran in MFX during M2 and nothing in M3 depends on the slot, but it is
 unverified with the new engine. Rejected: keeping M3 open for it (the first thing M5 does is
 choose a slot per endpoint, which will test it again).
+
+### D-45 · M4 scope, order of work and test client
+Decided with `/grilling` (22 questions, the owner picked every answer). Steps, each building and
+passing the checks: (1) `sfx-ipc` and the shared memory, read by the APO; (2) pipe protocol and a
+minimal tray without icon; (3) presets, writing the config, the icon; (4) rules per device; (5)
+rules per application; (6) hotkeys and notifications; (7) real test on the desktop with two
+registered endpoints (HyperX Cloud 2 plus one more), a real game or a player as stand-in, and the
+laptop skipped as in D-44. The test client is a permanent crate `sfx-ctl` (`set`, `preset apply`,
+`status` with the meters); the tray's integration tests use it too. Rejected: moving hotkeys and
+notifications to M6 (they are last, so they can still slip), a throwaway PowerShell client (does
+not test the real protocol).
+
+### D-46 · Shared memory: one memory-mapped file per endpoint, in `ProgramData`
+`%ProgramData%\system-audio-fx\run\<endpoint-id>.bin`, a fixed `#[repr(C)]` layout with a `version`
+and reserved space, created by the APO at lock when missing and opened by the tray. It carries
+live parameters (tray to engine), meters (peak/RMS per channel, in and out, written by the audio
+thread into atomics) and a status block (mode, swaps, measured CPU). The spectrum waits for M6.
+The folder has the same ACL as `config` (LOCAL SERVICE and Users modify). Rejected: a `Global\`
+object (a normal user cannot create one without `SeCreateGlobalPrivilege`, and if the APO creates
+it the tray has nothing to open until audio plays; the install service only exists in M5), one
+file with a slot table (needs allocation between APO instances). **Verified in step 1a (D-53):** LOCAL
+SERVICE inside `audiodg` creates and writes the file and a normal user reads and writes it.
+
+### D-47 · Live parameters: overlay, polled table, fast path, stable node ids
+(Refined by D-54: one ordered queue instead of a third one, and how the control side works.)
+A live value is an **overlay** on the config, never the source of truth (D-05). The tray writes
+entries {key, value, seq} into the table; a control thread in the APO reads it every 10 ms
+(atomics, no lock) and sends only what changed. Named events need `Global\` too, hence the
+polling. Fast path: the control thread computes the coefficients and sends them on a third `rtrb`
+queue; the audio thread only applies them with the 10 ms glide of D-13 (the `Effect` trait gets a
+"prepare change" method for the control side and an "apply" for the audio side). When a change
+alters the graph's structure (a neutral node becomes active, D-37) the control thread compiles
+and swaps the whole graph (D-38). Persistence: the tray writes the file about 1 s after the last
+change and raises a `generation` in the memory, and the APO drops the overlay on a new generation.
+Addressing: every node in `chain` gets an optional `id` (additive, the format stays `version` 1;
+a parameter is `eq-main.band3.gain_db`), so it survives reordering and the compiler's dropping and
+merging. Rejected: swap only (a dragged slider gives a row of 20 ms fades, D-41), an event ring
+(the live state is lost when the APO restarts), unsaved overlay (a moved slider would seem saved),
+writing the file on every tick, addressing by chain index.
+
+### D-48 · The pipe: JSON lines, `tokio`, current user only
+`\\.\pipe\system-audio-fx`: one JSON message per line; a request has an `id`, the answer repeats
+it, the server also sends events (preset or device changed), and a `protocol_version` is
+exchanged at connect. The server is `tokio` with minimal features (`rt`, `net`, `io-util`,
+`sync`, `macros`), one task per connection, on a thread of its own; the Win32 message loop (icon,
+hotkeys) stays on the main thread. The DACL allows only the SID of the user running the tray, and
+remote clients are rejected. Rejected: a binary format (cannot be read by eye, message volume is
+small), `std` threads (no async to learn, and the roadmap asks for it), a pipe open to every local
+user.
+
+### D-49 · Rules per device: one config file per endpoint (extends D-35)
+The APO learns its endpoint at `Initialize` and reads `config\<endpoint-id>.json`; if that file is
+missing it reads `config.json` as the default, so M3 keeps working. The tray writes each
+endpoint's file from the rules, so two devices playing at once get their own chain. The tray only
+manages endpoints that have our CLSID in `FxProperties` (read-only registry check; the install
+service takes over in M5). With no live APO for an endpoint the tray still works: it writes files
+and presets, live commands answer `engine_not_running` and `status` shows the endpoint as
+inactive (D-03: audio never depends on the tray). **To verify in step 4:** that the APO can find
+its endpoint ID at `Initialize`; if not, ask the owner for the fallback (the tray rewrites one
+`config.json` when the default device changes). Rejected: that fallback as the first choice (all
+active devices would share one chain), managing every active render endpoint (a rule would seem to
+work where the APO is not installed), queuing live commands for later (more code for a rare case).
+
+### D-50 · Presets: the engine's own format, in `ProgramData`
+A preset is a JSON `version` 1 file in `%ProgramData%\system-audio-fx\presets\<name>.json`, the
+same format as `config.json`, so one parser in `sfx-engine` checks both and `sfx-wav-cli --config`
+can try any preset. Applying one means writing its content atomically (temp file plus rename, so
+the APO's watcher never sees half a file) into the endpoint's config. Rules and tray settings go
+into `tray.json` next to them. Machine-wide like `config.json` (D-35); revisit at the installer
+(R). Rejected: `%APPDATA%` per user (two places to look, no second user to serve).
+
+### D-51 · Rules per application: exe name, list order, while the session exists
+Rules live in `tray.json` as `{device?, app?, preset}`. An application rule matches on the exe
+file name, case-insensitive (`valorant.exe`). When several matching applications have a session on
+the same endpoint, the **first rule in the list** wins (the UI reorders it); the order of kinds is
+application rule, then device rule, then the default. A rule applies as long as the process has a
+WASAPI session on the endpoint, Active or Inactive but not Expired, and the previous preset
+returns about 3 s after it ends, so pauses in a game's sound do not flip the preset. Effects still
+apply to all audio, the rule only chooses the preset (project.md keeps "different effects per
+application" out of scope). Rejected: matching on the full path (breaks when a game updates into a
+versioned folder), "most recently started wins" (a browser's notification sound mid-game would
+change the preset), numeric priorities (too much for one user), Active-only with a grace period
+(more preset changes).
+
+### D-52 · Tray shell: `tray-icon`, `global-hotkey`, `windows`; single instance
+The icon and menu come from `tray-icon` and the hotkeys from `global-hotkey` (both from the Tauri
+team, MIT), and the WASAPI sessions (`IAudioSessionManager2`) from the `windows` crate. The tray
+is not inside `audiodg`, so a crate with a problem is far cheaper than in the APO (D-18).
+Notifications are chosen at step 6: balloon tips from `tray-icon` or WinRT toasts (which need an
+AUMID for an unpackaged app). One instance through a named mutex; "Start with Windows" in the menu
+writes `HKCU\...\Run`, off by default until the installer. Rejected: everything by hand with
+`Shell_NotifyIconW` and `RegisterHotKey` (about 300 lines more, no gain for the user), a mutex
+without autostart (the owner would start the tray by hand after every restart while testing).
+
+### D-53 · M4 step 1a: an all-atomic block, `memmap2`, 10 ms look in the watcher
+Step 1 is split: **1a** (done, not yet run in `audiodg`) is the layout, the mapping, the status
+the engine publishes and noticing live values; **1b** applies them (node `id`s, the `Effect`
+extension, the third queue, meters). The block in `sfx-ipc` holds only atomics, so both sides use
+it through `&`; all-zero bytes are a valid empty block, and opening prepares it by writing the
+version and then the magic. A live entry packs a 32-bit FNV-1a key and the `f32` into one `u64`
+(no torn reads, no seqlock; the writer must check that its names do not collide, 64 entries).
+The file is mapped with `memmap2` (`MmapRaw`), which makes the same `CreateFileMapping` call as
+D-46 asks for and leaves one small `unsafe` cast in our code. The watcher thread now wakes every
+10 ms when the file opened (the config is still read every 500 ms), raises a heartbeat and counts
+new values in `live_seen`. The file is `run\default.bin` until the APO knows its endpoint (step 4);
+`register-apo.ps1` creates `run` with LOCAL SERVICE and Users modify, and the APO never creates the
+folder: without it, or when the file is refused, the engine runs as before (D-03). Rejected:
+calling `CreateFileMapping` by hand (more `unsafe`, no gain), a seqlock per entry (a packed `u64`
+is enough), logging each live value above `DEBUG` (a dragged slider would fill the log).
+**Result on the desktop** (HyperX Cloud 2, EFX, release DLL, 135 s, 13521 blocks): `audiodg` created
+`run\default.bin` and the file got the folder's ACL (Users and LOCAL SERVICE modify); the user's
+`poke show` read `active`, 48000 Hz, 2 ch and a growing heartbeat; a value written by `poke set`
+was noticed (`live seen: 1`, `live value 0xb561a42e = -3` in `apo.log`); after `unregister-apo.ps1`
+the mode read `stopped`; 0 trips, 0 leaked, 0.755 % of one core for a 10-band chain with the
+watcher at 10 ms. Finding: the heartbeat ran at about 64 per second, not 100 (8673 beats in about
+135 s), because `recv_timeout(10 ms)` rounds up to the 15.6 ms Windows timer tick. A live value
+is therefore picked up within about 16 ms, which suits the 10 ms glide of D-13 (the gain moves
+in small steps at 64 Hz); do not count on 10 ms in step 1b, and do not raise the timer resolution
+inside `audiodg` without a reason.
+
+### D-54 · M4 step 1b: live values reach the audio thread (refines D-47)
+Written, tested and run in `audiodg` on the desktop (result at the end). (1) **One queue, not a third:** graphs
+and prepared changes travel in one `rtrb` queue (`Message::Graph` / `Message::Change`, 256 slots),
+so a change always lands on the graph it was prepared for: the runner `peek`s, applies a change to
+the newest graph at once, and leaves a graph in the queue while a fade runs. Rejected: a third queue
+(a change could reach the old graph while the new one waits, and would need a graph number to guard
+it). (2) **The control side** is `Controller` in `sfx-engine`: it keeps the config of the file, the
+live values on top (the overlay) and a `Plan` (the stages after neutral nodes were dropped, headroom
+added and preamps merged). A live value is applied to a copy of the config, a new plan is made and
+`Plan::diff` returns prepared `Change`s when only values moved (the headroom preamp follows a band's
+gain by itself), or `None` when nodes appear, disappear or change type: then a whole graph is built
+and swapped with the 20 ms fade. Rejected: a shadow copy of the effects (a second place to keep in
+step with the graph). (3) **Names:** a node may have an `id` (letters, digits, `-`, `_`, unique);
+its parameters are `<id>.gain_db`, `<id>.balance`, `<id>.band<N>.freq|gain_db|q` (counting from 0,
+only the fields a band type has). The 32-bit key of a path (`key_hash` in `sfx-ipc`) is made in the
+APO, so the engine knows no hashing; two paths with one key are logged and the second is not live.
+(4) **The overlay survives a new file and ends on a new `generation`:** the tray writes the file,
+empties the table and then raises the number; a reload by itself must not drop a value that is
+newer than the file. A hand edit of `config.json` therefore does not move a parameter that has a live
+value until the tray raises the generation. (5) **Meters:** the `Runner` measures peak and rms per
+channel (8 at most) before and after the graph; skipped silence is not measured (1.4 us instead of
+3.7 us per block). `Publisher` stores them, `blocks`, `swaps` and `bypass`/`active` into the shared
+memory with relaxed atomics; `EngineEffect` calls it after every block. Cost with a 10-band chain:
+33.6 us per block in the benchmark (31.4 us before). Gaps: `MODE_FAULTED` is never written (a panic
+leaves the control thread running and `Processor` does not tell it) and `cpu_permille` stays 0 (the
+timing lives in `Apo`); both belong with the tray in step 2. Rejected: `Mutex` around the
+config (the audio thread would wait), applying a change with `set_param` on the audio thread (D-13).
+**Result on the desktop** (HyperX Cloud 2, EFX, release DLL, `live-test.json`, 8776 blocks, about
+90 s): `pre.gain_db -12` and `eq.band1.gain_db 10` went to the audio thread as prepared changes
+(`changes: 3`: the preamp; then the band and the headroom preamp that follows it), `bal.balance
+0.8` made a structural change (log: `preamp -22.0 dB > eq 3 bands > balance +0.80`), and `clear`
+raised the generation, dropped the live values and swapped back (`preamp -6.0 dB > eq 3 bands`).
+`swaps: 3` (the file copied while playing, the balance, the return), `trips: 0`, `leaked: 0`;
+`timing: average 44.9 us, longest 386.1 us, 0.449 % of one core` for a preamp and 3 bands; the
+meters showed in and out levels in `poke show`. Not exercised: a value for a parameter whose node
+is not in the config yet (it is refused and not kept, so it is lost if a later file adds that
+`id`; it does not happen when the tray writes only what the config has, but the tray must keep
+that in mind), and the 10-band chain with live values. After the test a small fix: the counters
+(`live_seen`, `blocks`, `swaps`) start from zero at each lock; before, `live_seen` kept counting
+across runs because the file outlives the stream.
 
 ## Open
 

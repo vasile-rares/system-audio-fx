@@ -3,12 +3,14 @@
 //! wrong. Decisions: D-38 (swap, crossfade) and D-39 (safety nets).
 //!
 //! Nothing here allocates, locks or can panic once the `Runner` is built: the buffers are
-//! sized up front, graphs travel through two lock-free queues (`rtrb`), and a graph that is no
-//! longer used goes back through the second queue to be freed on the control thread.
+//! sized up front, graphs and prepared parameter changes (D-47) travel to the audio thread in
+//! one lock-free queue (`rtrb`), so a change always lands on the graph it was prepared for, and
+//! a graph that is no longer used goes back through a second queue to be freed on the control
+//! thread.
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
-use crate::{AudioBuffer, Graph, StreamConfig};
+use crate::{AudioBuffer, Change, Graph, StreamConfig};
 
 /// Length of the crossfade between the old and the new graph.
 const FADE_MS: f64 = 20.0;
@@ -18,8 +20,56 @@ const PEAK_LIMIT: f32 = 4.0;
 const SILENCE_PEAK: f32 = 1e-6;
 /// How many silent blocks in a row (zero input, silent output) before processing is skipped.
 const QUIET_BLOCKS_BEFORE_SKIP: u32 = 2;
-/// Room in each of the two queues.
+/// Room in the queue back to the control thread.
 const QUEUE_SLOTS: usize = 8;
+/// Room in the queue to the audio thread: a dragged slider sends one change per 16 ms or so,
+/// and a change can wait behind a crossfade of 20 ms.
+const MESSAGE_SLOTS: usize = 256;
+
+/// How many channels have a meter; the rest of a surround stream is not measured.
+pub const METERED_CHANNELS: usize = 8;
+
+/// Peak and rms of the last block per channel, as it came in and as it went out.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Levels {
+    pub in_peak: [f32; METERED_CHANNELS],
+    pub in_rms: [f32; METERED_CHANNELS],
+    pub out_peak: [f32; METERED_CHANNELS],
+    pub out_rms: [f32; METERED_CHANNELS],
+}
+
+/// Measures `samples` (interleaved) into `peak` and `rms`; channels beyond the arrays are
+/// skipped and metered channels the block does not have are set to zero.
+fn measure(
+    samples: &[f32],
+    channels: usize,
+    peak: &mut [f32; METERED_CHANNELS],
+    rms: &mut [f32; METERED_CHANNELS],
+) {
+    *peak = [0.0; METERED_CHANNELS];
+    *rms = [0.0; METERED_CHANNELS];
+    if channels == 0 {
+        return;
+    }
+    let mut sum_squares = [0.0_f32; METERED_CHANNELS];
+    for frame in samples.chunks_exact(channels) {
+        for ((&sample, peak), sum) in frame.iter().zip(peak.iter_mut()).zip(&mut sum_squares) {
+            *peak = peak.max(sample.abs());
+            *sum += sample * sample;
+        }
+    }
+    let frames = (samples.len() / channels).max(1) as f32;
+    for (rms, sum) in rms.iter_mut().zip(sum_squares) {
+        *rms = (sum / frames).sqrt();
+    }
+}
+
+/// What the control thread sends to the audio thread, in order.
+#[derive(Debug)]
+enum Message {
+    Graph(Graph),
+    Change(Change),
+}
 
 /// Counters for the log; the audio thread only increments them.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -28,6 +78,8 @@ pub struct RunnerStats {
     pub blocks: u64,
     /// Graphs swapped in.
     pub swaps: u64,
+    /// Prepared parameter changes applied to the running graph.
+    pub changes: u64,
     /// Times the output was NaN or too loud and the block was replaced by the input.
     pub trips: u64,
     /// Blocks skipped because the sound was silent.
@@ -64,19 +116,20 @@ pub struct Runner {
     /// Input and output are silent: `process` is skipped until the input is not zero.
     silent: bool,
     quiet_blocks: u32,
-    incoming: Consumer<Graph>,
+    incoming: Consumer<Message>,
     outgoing: Producer<Graph>,
     /// A copy of the block as it came in (to restore it, and to feed the fade).
     dry: Vec<f32>,
     /// The old graph's output while fading.
     scratch: Vec<f32>,
     stats: RunnerStats,
+    levels: Levels,
 }
 
 /// The control-thread end: hands new graphs to the `Runner` and frees the old ones.
 #[derive(Debug)]
 pub struct GraphSender {
-    to_audio: Producer<Graph>,
+    to_audio: Producer<Message>,
     from_audio: Consumer<Graph>,
 }
 
@@ -85,9 +138,28 @@ impl GraphSender {
     /// ended. Gives the graph back when the queue is full.
     pub fn send(&mut self, graph: Graph) -> Result<(), Graph> {
         self.collect_retired();
-        self.to_audio
-            .push(graph)
-            .map_err(|PushError::Full(graph)| graph)
+        // This is the only producer, so a queue seen not full stays so until we push.
+        if self.to_audio.is_full() {
+            return Err(graph);
+        }
+        match self.to_audio.push(Message::Graph(graph)) {
+            Err(PushError::Full(Message::Graph(graph))) => Err(graph),
+            _ => Ok(()),
+        }
+    }
+
+    /// Offers a prepared change for the node of the graph sent last (or of the running graph
+    /// when none is waiting). It is applied at the next block, in order after everything sent
+    /// before it. Gives the change back when the queue is full; the caller then sends a whole
+    /// new graph instead.
+    pub fn send_change(&mut self, change: Change) -> Result<(), Change> {
+        if self.to_audio.is_full() {
+            return Err(change);
+        }
+        match self.to_audio.push(Message::Change(change)) {
+            Err(PushError::Full(Message::Change(change))) => Err(change),
+            _ => Ok(()),
+        }
     }
 
     /// Drops the graphs the audio thread has finished with; returns how many.
@@ -110,7 +182,7 @@ impl Runner {
         max_frames: usize,
         initial: Option<Graph>,
     ) -> (Self, GraphSender) {
-        let (to_audio, incoming) = RingBuffer::new(QUEUE_SLOTS);
+        let (to_audio, incoming) = RingBuffer::new(MESSAGE_SLOTS);
         let (outgoing, from_audio) = RingBuffer::new(QUEUE_SLOTS);
         let max_samples = max_frames.max(1) * stream.channels;
         let fade_frames =
@@ -129,6 +201,7 @@ impl Runner {
             dry: vec![0.0; max_samples],
             scratch: vec![0.0; max_samples],
             stats: RunnerStats::default(),
+            levels: Levels::default(),
         };
         (
             runner,
@@ -141,6 +214,11 @@ impl Runner {
 
     pub fn stats(&self) -> RunnerStats {
         self.stats
+    }
+
+    /// The levels of the last block (of the last piece, for a long host block).
+    pub fn levels(&self) -> &Levels {
+        &self.levels
     }
 
     /// True after NaN or a too-loud output: the audio passes unchanged until a new graph
@@ -166,8 +244,23 @@ impl Runner {
     }
 
     fn process_piece(&mut self, block: &mut [f32]) {
+        // Skipped silence stays silent, so there is nothing to measure.
+        if self.silent && block.iter().all(|&sample| sample == 0.0) {
+            self.levels = Levels::default();
+            self.process_piece_unmetered(block);
+            return;
+        }
+        let channels = self.stream.channels;
+        let levels = &mut self.levels;
+        measure(block, channels, &mut levels.in_peak, &mut levels.in_rms);
+        self.process_piece_unmetered(block);
+        let levels = &mut self.levels;
+        measure(block, channels, &mut levels.out_peak, &mut levels.out_rms);
+    }
+
+    fn process_piece_unmetered(&mut self, block: &mut [f32]) {
         self.stats.blocks += 1;
-        self.take_new_graph();
+        self.take_messages();
 
         let n = block.len();
         let channels = self.stream.channels;
@@ -218,16 +311,38 @@ impl Runner {
         }
     }
 
-    /// Picks up the next graph from the control thread, when nothing else is going on.
-    fn take_new_graph(&mut self) {
-        // Two free slots in the way back: a swap sends back at most two graphs (a stale one
-        // now, the old one when the fade ends), and they must never be freed here.
-        if self.fade.is_some() || self.outgoing.slots() < 2 {
-            return;
+    /// Takes what the control thread sent, in order: prepared changes go to the newest graph
+    /// (the one in use, or the one fading in), and a new graph is taken when nothing else is
+    /// going on.
+    fn take_messages(&mut self) {
+        loop {
+            let is_change = match self.incoming.peek() {
+                Ok(Message::Change(_)) => true,
+                Ok(Message::Graph(_)) => false,
+                Err(_) => return,
+            };
+            if is_change {
+                if let Ok(Message::Change(change)) = self.incoming.pop()
+                    && let Some(current) = self.current.as_mut()
+                {
+                    current.apply(&change);
+                    self.stats.changes += 1;
+                }
+                continue;
+            }
+            // Two free slots in the way back: a swap sends back at most two graphs (a stale one
+            // now, the old one when the fade ends), and they must never be freed here.
+            if self.fade.is_some() || self.outgoing.slots() < 2 {
+                return;
+            }
+            let Ok(Message::Graph(new)) = self.incoming.pop() else {
+                return;
+            };
+            self.start_swap(new);
         }
-        let Ok(new) = self.incoming.pop() else {
-            return;
-        };
+    }
+
+    fn start_swap(&mut self, new: Graph) {
         if new.stream() != self.stream {
             self.stats.rejected += 1;
             self.retire(new);
@@ -371,7 +486,7 @@ fn mix(block: &mut [f32], old: &[f32], done: usize, fade_frames: usize, channels
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Effect, EqBand, ParamInfo, ParametricEq, Preamp};
+    use crate::{Change, Effect, EqBand, ParamChange, ParamInfo, ParametricEq, Preamp};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, ThreadId};
@@ -599,7 +714,7 @@ mod tests {
     #[test]
     fn a_full_queue_gives_the_graph_back() {
         let (_runner, mut sender) = runner_with(None);
-        for _ in 0..QUEUE_SLOTS {
+        for _ in 0..MESSAGE_SLOTS {
             assert!(sender.send(gain_graph(0.0)).is_ok());
         }
         assert!(sender.send(gain_graph(0.0)).is_err());
@@ -779,5 +894,132 @@ mod tests {
         effect.latency = 7;
         let (runner, _sender) = runner_with(Some(probe_graph(effect)));
         assert_eq!(runner.latency_samples(), 7);
+    }
+
+    // --- prepared parameter changes (D-47) ---
+
+    fn change(db: f32) -> Change {
+        Change {
+            node: 0,
+            change: ParamChange::preamp(db),
+        }
+    }
+
+    fn left_of(data: &[f32]) -> Vec<f32> {
+        data.iter().step_by(2).copied().collect()
+    }
+
+    #[test]
+    fn a_change_moves_the_running_graph_with_a_glide_and_no_fade() {
+        let (mut runner, mut sender) = runner_with(Some(gain_graph(0.0)));
+        sender.send_change(change(-6.0206)).unwrap();
+        let mut data = dc(BLOCK_FRAMES * 4, 1.0);
+        run_all(&mut runner, &mut data);
+
+        let left = left_of(&data);
+        assert!(left[0] > 0.9, "no jump: {}", left[0]);
+        assert!((left[left.len() - 1] - 0.5).abs() < 1e-3);
+        // The glide takes 10 ms (480 frames) from 1.0 to 0.5.
+        let biggest_step = left
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0, f32::max);
+        assert!(biggest_step <= 0.5 / 480.0 * 1.1, "{biggest_step}");
+        let stats = runner.stats();
+        assert_eq!((stats.swaps, stats.changes), (0, 1));
+    }
+
+    #[test]
+    fn a_change_sent_after_a_graph_belongs_to_that_graph() {
+        let (mut runner, mut sender) = runner_with(Some(gain_graph(-20.0)));
+        sender.send(gain_graph(0.0)).unwrap();
+        sender.send_change(change(-6.0206)).unwrap();
+        let mut data = dc(BLOCK_FRAMES * 10, 1.0);
+        run_all(&mut runner, &mut data);
+        let left = left_of(&data);
+        assert!((left[left.len() - 1] - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn changes_queued_behind_a_second_graph_wait_for_it() {
+        let (mut runner, mut sender) = runner_with(Some(gain_graph(-20.0)));
+        sender.send(gain_graph(-10.0)).unwrap();
+        sender.send(gain_graph(0.0)).unwrap();
+        sender.send_change(change(-6.0206)).unwrap();
+        let mut data = dc(BLOCK_FRAMES * 20, 1.0);
+        run_all(&mut runner, &mut data);
+        let left = left_of(&data);
+        assert!((left[left.len() - 1] - 0.5).abs() < 1e-3);
+        let stats = runner.stats();
+        assert_eq!((stats.swaps, stats.changes, stats.leaked), (2, 1, 0));
+    }
+
+    #[test]
+    fn a_change_with_no_graph_is_dropped() {
+        let (mut runner, mut sender) = runner_with(None);
+        sender.send_change(change(-20.0)).unwrap();
+        let mut data = dc(BLOCK_FRAMES, 0.7);
+        run_all(&mut runner, &mut data);
+        assert!(data.iter().all(|&s| s == 0.7));
+        assert_eq!(runner.stats().changes, 0);
+    }
+
+    #[test]
+    fn a_full_queue_gives_the_change_back() {
+        let (_runner, mut sender) = runner_with(None);
+        for _ in 0..MESSAGE_SLOTS {
+            assert!(sender.send_change(change(-1.0)).is_ok());
+        }
+        assert_eq!(sender.send_change(change(-2.0)), Err(change(-2.0)));
+    }
+
+    // --- levels for the meters ---
+
+    #[test]
+    fn levels_hold_the_peak_and_rms_of_every_channel_before_and_after_the_graph() {
+        let (mut runner, _sender) = runner_with(Some(gain_graph(-6.0206)));
+        let mut data: Vec<f32> = (0..BLOCK_FRAMES).flat_map(|_| [0.5, -0.25]).collect();
+        run_all(&mut runner, &mut data);
+        let levels = runner.levels();
+        // Constant signals: the peak and the rms are the absolute value.
+        assert!((levels.in_peak[0] - 0.5).abs() < 1e-6);
+        assert!((levels.in_peak[1] - 0.25).abs() < 1e-6);
+        assert!((levels.in_rms[0] - 0.5).abs() < 1e-5);
+        assert!((levels.in_rms[1] - 0.25).abs() < 1e-5);
+        // The preamp (-6 dB, already settled at the first sample) halves them.
+        assert!((levels.out_peak[0] - 0.25).abs() < 1e-3);
+        assert!((levels.out_rms[1] - 0.125).abs() < 1e-3);
+        // Channels the stream does not have stay at zero.
+        assert_eq!(levels.in_peak[2], 0.0);
+    }
+
+    #[test]
+    fn silence_has_zero_levels_and_a_block_without_a_graph_passes_its_level_through() {
+        let (mut runner, _sender) = runner_with(None);
+        let mut data = dc(BLOCK_FRAMES, 0.0);
+        run_all(&mut runner, &mut data);
+        assert_eq!(runner.levels().in_peak[0], 0.0);
+        assert_eq!(runner.levels().out_rms[0], 0.0);
+
+        let mut data = dc(BLOCK_FRAMES, 0.4);
+        run_all(&mut runner, &mut data);
+        assert!((runner.levels().out_peak[0] - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn skipped_silence_has_zero_levels_and_sound_brings_them_back() {
+        let (mut runner, _sender) = runner_with(Some(gain_graph(0.0)));
+        let mut loud = dc(BLOCK_FRAMES, 0.5);
+        run_all(&mut runner, &mut loud);
+        assert!(runner.levels().in_peak[0] > 0.4);
+
+        let mut quiet = dc(BLOCK_FRAMES * 4, 0.0);
+        run_all(&mut runner, &mut quiet);
+        assert!(runner.stats().skipped_silent > 0, "silence was skipped");
+        assert_eq!(*runner.levels(), Levels::default());
+
+        let mut loud = dc(BLOCK_FRAMES, 0.25);
+        run_all(&mut runner, &mut loud);
+        assert!((runner.levels().out_peak[0] - 0.25).abs() < 1e-6);
     }
 }

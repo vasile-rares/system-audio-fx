@@ -1,6 +1,6 @@
 use std::fmt;
 
-use crate::{AudioBuffer, Effect, StreamConfig};
+use crate::{AudioBuffer, Change, Effect, StreamConfig};
 
 /// A chain of effects, prepared for one stream format, that processes a block from the first
 /// effect to the last.
@@ -59,6 +59,14 @@ impl Graph {
         }
     }
 
+    /// Hands a prepared change to the effect it names; a node that does not exist is ignored.
+    /// Audio-thread safe when the effects are.
+    pub fn apply(&mut self, change: &Change) {
+        if let Some(effect) = self.effects.get_mut(change.node) {
+            effect.apply_change(&change.change);
+        }
+    }
+
     /// Processes the block in place. Audio-thread safe when the effects are.
     pub fn process(&mut self, buf: &mut AudioBuffer<'_>) {
         for effect in &mut self.effects {
@@ -70,7 +78,7 @@ impl Graph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{ParamInfo, Preamp};
+    use crate::{Change, ParamChange, ParamInfo, Preamp};
 
     struct Delay(usize);
 
@@ -122,5 +130,24 @@ mod tests {
         let graph = Graph::from_effects(effects, STEREO_48K);
         assert_eq!(graph.latency_samples(), 42);
         assert_eq!(graph.stream(), STEREO_48K);
+    }
+
+    #[test]
+    fn a_change_reaches_only_the_node_it_names() {
+        let effects: Vec<Box<dyn Effect>> =
+            vec![Box::new(Preamp::new(0.0)), Box::new(Preamp::new(0.0))];
+        let mut graph = Graph::from_effects(effects, STEREO_48K);
+        graph.apply(&Change {
+            node: 1,
+            change: ParamChange::preamp(-6.0206),
+        });
+        // A node that does not exist is ignored.
+        graph.apply(&Change {
+            node: 9,
+            change: ParamChange::preamp(-60.0),
+        });
+        let mut data = vec![1.0_f32; 2 * 960];
+        graph.process(&mut AudioBuffer::new(&mut data, 2).unwrap());
+        assert!((data[data.len() - 1] - 0.5).abs() < 1e-3);
     }
 }

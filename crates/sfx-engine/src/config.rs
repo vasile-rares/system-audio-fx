@@ -46,9 +46,33 @@ pub enum Headroom {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
-    Preamp { gain_db: f32 },
-    Eq { bands: Vec<Band> },
-    Balance { balance: f32 },
+    Preamp {
+        #[serde(default)]
+        id: Option<String>,
+        gain_db: f32,
+    },
+    Eq {
+        #[serde(default)]
+        id: Option<String>,
+        bands: Vec<Band>,
+    },
+    Balance {
+        #[serde(default)]
+        id: Option<String>,
+        balance: f32,
+    },
+}
+
+impl Node {
+    /// The node's name for live parameters (`<id>.gain_db`, `<id>.band0.freq`, ...), when it
+    /// has one (D-47). Only letters, digits, `-` and `_`, and unique in the chain.
+    pub fn id(&self) -> Option<&str> {
+        match self {
+            Self::Preamp { id, .. } | Self::Eq { id, .. } | Self::Balance { id, .. } => {
+                id.as_deref()
+            }
+        }
+    }
 }
 
 /// One EQ band as written in the file. `q` is optional on `peaking`, `low_pass` and
@@ -109,6 +133,8 @@ pub enum ConfigError {
     Invalid(#[from] serde_json::Error),
     #[error("config version {found} is not supported (this build reads version {CONFIG_VERSION})")]
     UnsupportedVersion { found: u32 },
+    #[error("node id {id:?} is not usable: {reason}")]
+    InvalidId { id: String, reason: &'static str },
 }
 
 /// Only the version, read first so that a newer file is reported as "newer" and not as
@@ -125,7 +151,34 @@ impl Config {
         if version != CONFIG_VERSION {
             return Err(ConfigError::UnsupportedVersion { found: version });
         }
-        Ok(serde_json::from_str(text)?)
+        let config: Self = serde_json::from_str(text)?;
+        config.check_ids()?;
+        Ok(config)
+    }
+
+    /// Ids are part of the live parameter names, so they must be plain and not repeat.
+    fn check_ids(&self) -> Result<(), ConfigError> {
+        let mut seen: Vec<&str> = Vec::new();
+        for id in self.chain.iter().filter_map(Node::id) {
+            let invalid = |reason| ConfigError::InvalidId {
+                id: id.to_string(),
+                reason,
+            };
+            if id.is_empty() {
+                return Err(invalid("it is empty"));
+            }
+            if !id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(invalid("only letters, digits, '-' and '_' are allowed"));
+            }
+            if seen.contains(&id) {
+                return Err(invalid("another node has the same id"));
+            }
+            seen.push(id);
+        }
+        Ok(())
     }
 }
 
@@ -144,7 +197,7 @@ mod tests {
 
     fn bands_of(text: &str) -> Vec<Band> {
         match Config::parse(text).unwrap().chain.remove(0) {
-            Node::Eq { bands } => bands,
+            Node::Eq { bands, .. } => bands,
             other => panic!("not an EQ: {other:?}"),
         }
     }
@@ -162,8 +215,20 @@ mod tests {
         assert_eq!(config.version, 1);
         assert_eq!(config.headroom, Headroom::Off);
         assert_eq!(config.chain.len(), 3);
-        assert_eq!(config.chain[0], Node::Preamp { gain_db: -3.0 });
-        assert_eq!(config.chain[2], Node::Balance { balance: 0.25 });
+        assert_eq!(
+            config.chain[0],
+            Node::Preamp {
+                id: None,
+                gain_db: -3.0
+            }
+        );
+        assert_eq!(
+            config.chain[2],
+            Node::Balance {
+                id: None,
+                balance: 0.25
+            }
+        );
 
         let bands = bands_of(ALL_BANDS);
         assert_eq!(bands.len(), 5);
@@ -237,6 +302,47 @@ mod tests {
             "",
         ] {
             assert!(Config::parse(bad).is_err(), "accepted: {bad}");
+        }
+    }
+
+    #[test]
+    fn a_node_may_have_an_id_and_the_others_have_none() {
+        let config = Config::parse(
+            r#"{ "version": 1, "chain": [
+                { "type": "preamp", "id": "pre", "gain_db": -3 },
+                { "type": "eq", "id": "eq-main", "bands": [] },
+                { "type": "balance", "id": "bal_1", "balance": 0.25 },
+                { "type": "preamp", "gain_db": 1 }
+            ] }"#,
+        )
+        .unwrap();
+        let ids: Vec<_> = config.chain.iter().map(Node::id).collect();
+        assert_eq!(ids, [Some("pre"), Some("eq-main"), Some("bal_1"), None]);
+        assert_eq!(
+            config.chain[0],
+            Node::Preamp {
+                id: Some("pre".into()),
+                gain_db: -3.0
+            }
+        );
+    }
+
+    #[test]
+    fn a_bad_or_repeated_id_is_refused() {
+        for bad in [
+            r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "", "gain_db": 0 } ] }"#,
+            r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "a.b", "gain_db": 0 } ] }"#,
+            r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "a b", "gain_db": 0 } ] }"#,
+            r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "caf\u00e9", "gain_db": 0 } ] }"#,
+            r#"{ "version": 1, "chain": [
+                { "type": "preamp", "id": "x", "gain_db": 0 },
+                { "type": "balance", "id": "x", "balance": 0 } ] }"#,
+        ] {
+            let error = Config::parse(bad).unwrap_err();
+            assert!(
+                matches!(error, ConfigError::InvalidId { .. }),
+                "{bad}: {error}"
+            );
         }
     }
 
