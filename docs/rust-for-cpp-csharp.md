@@ -241,6 +241,45 @@ Without it, Rust may reorder fields.
 - **`HashMap<String, Target>`** is `unordered_map` / `Dictionary`; iterating it gives no
   order, so `Controller::paths` sorts before it returns.
 
+## Async, `tokio` and a blocking client (M4 step 2)
+
+- **`async fn` is lazy.** In C#, calling an `async Task` method starts it; in Rust it only builds
+  a *future* (a state machine, like the one the C# compiler makes) and nothing runs until
+  something polls it. That something is a *runtime*, here `tokio`; C# has it built in
+  (`SynchronizationContext` + thread pool). `.await` is the same word with the same meaning.
+- **One thread for all connections.** `Builder::new_current_thread()` makes a runtime that runs
+  every task on the calling thread; `tokio::spawn` is `Task.Run` but cooperative: a task only
+  yields at an `.await`, so a long blocking call would freeze every connection. Blocking work
+  (`Service::handle` reads files and sleeps 40 ms) goes to `spawn_blocking`, which is a thread
+  pool, like `Task.Run` in C#.
+- **`tokio::select!`** waits for the first of several futures and drops the others; here "a client
+  connected" or "stop was asked". C# has no direct twin (`Task.WhenAny` is close, but the loser
+  keeps running there, while here it is cancelled by being dropped).
+- **A channel for one message:** `oneshot::channel()` is a `TaskCompletionSource<T>` that can be
+  completed once; `std::sync::mpsc` is a `BlockingCollection<T>`. `ServerHandle` keeps the
+  sender of the first and `Drop` sends "stop" and joins the thread: RAII for a thread, like a
+  `using` around a worker in C#, or a destructor that calls `join()` in C++.
+- **`Arc<Service>`** is `shared_ptr<const Service>`: every connection task holds a clone, and
+  `handle(&self)` only needs `&`, so no lock is needed.
+- **The client has no `async` at all.** A named pipe opens like a file, so `OpenOptions::new()
+  .read(true).write(true).open(r"\\.\pipe\name")` is `CreateFileW` and the result is a normal
+  `File`; `BufReader::read_line` reads a line. One request at a time does not need a runtime.
+  The cost of `async` (a runtime in every program) is paid only where there are many
+  connections.
+- **`unsafe impl Send for PipeSecurity {}`** is a promise to the compiler, like a C++
+  `// thread-safe` comment that is checked by nobody: the type holds a raw pointer, so Rust
+  assumes it is not thread-safe; we know the memory it points to is never changed.
+- **Win32 out-parameters:** `OpenProcessToken(.., &mut token)` is C's `HANDLE*`; the `windows`
+  crate returns `Result<()>` and we map the error with `.map_err(io::Error::other)`. Memory that
+  Windows allocates (`LocalAlloc`) is freed with `LocalFree` by hand, since Rust does not know
+  about it; the `Drop` of `PipeSecurity` does that.
+- **`clap` derive** reads `#[arg(...)]` and `#[command(...)]` attributes on a struct and an enum
+  and writes the argument parser: like `System.CommandLine` with attributes, but resolved at
+  compile time. `anyhow::Result` is "any error, with a message chain": what `main` returns in a
+  program that only wants to print the error and exit with code 1.
+- **`if let ... && let ...`** (edition 2024) chains patterns in one `if`, like several `is`
+  patterns joined with `&&` in C#.
+
 ## Numeric casts with `as` (M1)
 
 `as` between numeric types never panics. Float to integer **saturates**: `-5.0 as u32` is

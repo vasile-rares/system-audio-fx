@@ -669,6 +669,56 @@ that in mind), and the 10-band chain with live values. After the test a small fi
 (`live_seen`, `blocks`, `swaps`) start from zero at each lock; before, `live_seen` kept counting
 across runs because the file outlives the stream.
 
+### D-55 · M4 step 2: the pipe protocol and a blocking client
+After connecting the tray sends one line `{"event":"hello","app":"sfx-tray","protocol_version":1}`;
+then each request `{"id","method","params"}` gets one `{"id","ok","result"|"error":{"code","message"}}`
+with the same `id` (`id` is null only when the line could not be read). Methods: `status`
+(every endpoint: engine state, stream, meters in channel count, live values with their path),
+`params` (paths `set` accepts), `set {path,value}`, `clear`. Error codes are strings (`bad_request`,
+`unknown_method`, `bad_params`, `engine_not_running`, `no_config`, `unknown_parameter`,
+`key_collision`, `table_full`, `internal`). A line over 64 KB gets `bad_request` and the connection
+is closed. The client (`sfx-ipc::client`) is **blocking**: a named pipe opens with `std::fs`,
+retrying for up to 2 s on `ERROR_PIPE_BUSY`; clients skip lines with an `event` field they do not
+know (room for pushed meters later). Rejected: an async client (`sfx-ctl` makes one call; every
+client would carry `tokio`), `serde` tagged enums for requests (an unknown method would be a parse
+error instead of an answer a newer client can read).
+
+### D-56 · M4 step 2: what the tray service does with a command
+**Alive** means the heartbeat in the shared file moves within 40 ms (the engine's control thread
+beats every 15 ms) and the mode is not `stopped`: the mode alone lies after `audiodg` was killed.
+`set` is checked against the live paths of `config.json` (`Config::live_paths`, sorted): unknown
+path, a value that is not a finite `f32`, and two paths with one 32-bit key are refused; it
+writes to every endpoint that is alive and never creates a shared file (that is the APO's job; a
+file made by the tray would hold values for an engine that never started). `clear` empties the
+table of every existing file and raises its `generation`. Endpoints are the `*.bin` files in `run\`
+plus `default` always. `set` is **not** saved to the config yet: saving comes with presets (step
+3). Rejected: trusting `mode` only; accepting any path and letting the APO ignore it (the owner
+would see "ok" for a typo); one `set` per endpoint (until step 4 there is one engine per file anyway).
+
+### D-57 · M4 step 2: the pipe server (refines D-48)
+`tokio` with a `current_thread` runtime on a thread named `sfx-pipe`, one task per connection, the
+blocking `Service::handle` on `spawn_blocking`. Features: D-48's `rt`, `net`, `io-util`, `sync`,
+`macros` plus `time` (not used by the server itself, enabled for the runtime driver in tests) and
+`signal` (Ctrl+C in the console build). The first pipe instance is created with
+`first_pipe_instance(true)`: a second tray fails with "Access is denied", which already makes
+the pipe single-instance; the mutex of D-52 is still needed for the icon in step 3. The DACL is
+`D:P(A;;GA;;;<current user SID>)` (protected: nothing inherited) and `reject_remote_clients(true)`;
+the Win32 calls are in `sfx-tray::security`, the only `unsafe` besides one call into `tokio`.
+Rejected: a multi-thread runtime (a handful of idle connections), the default pipe DACL (it
+lets Everyone read), `ctrlc` as another dependency (`tokio::signal` is already there).
+**Checked:** 20 + 10 tests in `sfx-tray` (service logic with a fake engine; the real server and
+client on a real pipe: several clients, a broken line, a 64 KB line, a second server, stop), 4 + 5
+in `sfx-ctl` (the built program against an in-process server); by hand `sfx-tray` and `sfx-ctl
+status|params|set` against the real `ProgramData`. **Result on the desktop** (HyperX Cloud 2, EFX,
+release DLL, `live-test.json`, `sfx-tray` and `sfx-ctl` as the user): `status` read `active`,
+48000 Hz, 2 ch, with in and out levels; `params` listed the 9 live paths; `set pre.gain_db -12`,
+`set eq.band1.gain_db 10` and `set bal.balance 0.8` were accepted, and the next `status` showed
+`live seen 3`, `swaps 2` (the balance made the structural swap), the three values under `live:`
+and the levels down by about 30 dB on the left (balance 0.8); `clear` answered `generation 2`.
+The five commands were pasted at once, so the whole run took about 0.3 s (17 heartbeats, 25
+blocks), which is why the levels still showed the glide. Not seen in the paste: the `status` after
+`clear` (the table empty and the sound back), and the owner's ear on the clicks.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

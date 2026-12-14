@@ -6,7 +6,9 @@ members = [
     "crates/sfx-dsp",
     "crates/sfx-engine",
     "crates/sfx-apo",
+    "crates/sfx-ctl",
     "crates/sfx-ipc",
+    "crates/sfx-tray",
     "crates/sfx-wav-cli",
 ]
 

@@ -17,7 +17,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M1 | DSP core, offline | done |
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
 | M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
-| M4 | Tray service and IPC | in progress: step 1 done (D-45..D-54), step 2 next |
+| M4 | Tray service and IPC | in progress: steps 1-2 done on the desktop (D-45..D-57), step 3 next |
 | M5 | Install service | |
 | M6 | Interface | |
 | M7 | Next effects | |
@@ -98,7 +98,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   values (about 64 times a second in practice); `register-apo.ps1` makes the `run` folder. Run in
   `audiodg` on the desktop and it works (D-53). Step 1b is written and tested too (D-54): live values
   move the sound with a glide, a structural one swaps the graph, levels go to the shared memory;
-  run in `audiodg` on the desktop: it works (0.449 % of one core for 3 bands, no trips, nothing leaked). Next: step 2, the pipe and a minimal tray with `sfx-ctl`. The first assumption of D-46 is
+  run in `audiodg` on the desktop: it works (0.449 % of one core for 3 bands, no trips, nothing leaked). Step 2 is written and tested (D-55..D-57): `sfx-ipc` has the protocol and a blocking client, `sfx-tray` a pipe server (`tokio`, current user only) with `status`, `params`, `set`, `clear`, and `sfx-ctl` is the command-line client; `poke` is gone. Run on the desktop in `audiodg`: `sfx-ctl status`, `params`, `set` and `clear` work through `sfx-tray` (D-57). Next: step 3, presets and the icon. The first assumption of D-46 is
   confirmed (LOCAL SERVICE in `audiodg` can use the memory-mapped file); one is left to verify: that
   the APO can learn its endpoint ID at `Initialize` (step 4, D-49).
 - **Open questions:** the UI framework and the licence are decided later (the config format is
@@ -214,8 +214,10 @@ the checks:
    the spectrum); the APO creates and opens it, a control thread polls the table every 10 ms;
    the `rtrb` queue that carries the graphs also brings precomputed coefficients to the audio thread; optional `id` on
    chain nodes in the config. First a small test that LOCAL SERVICE in `audiodg` can open the file.
-2. **Pipe and minimal tray** (D-48): `tokio` server, JSON lines, current user only; `sfx-ctl`
-   (`set`, `status` with meters); no icon yet.
+2. **Pipe and minimal tray** (D-48, D-55..D-57): **done, run on the desktop (D-57).**
+   `tokio` server, JSON lines, current user only; `sfx-ctl` (`status` with meters, `params`,
+   `set`, `clear`); no icon yet; `sfx-tray` is a console program for now. Still open from step 1:
+   `MODE_FAULTED` is never written and `cpu_permille` stays 0.
 3. **Presets and icon** (D-50, D-52): `presets\*.json`, atomic write into the config, `tray.json`,
    `tray-icon` menu, single instance, autostart option (off by default).
 4. **Rules per device** (D-49): the APO finds its endpoint ID and reads `config\<endpoint-id>.json`

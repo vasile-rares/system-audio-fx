@@ -4,11 +4,16 @@
 //!   side can read and write it through `&` while the other does the same.
 //! - `mapping`: opens the file `run\<endpoint>.bin` and maps it into memory.
 //!
-//! The pipe protocol joins this crate in M4 step 2.
+//! - `protocol`: the JSON lines spoken on the pipe `\\.\pipe\system-audio-fx` (D-48, D-55).
+//! - `client`: a blocking pipe client, used by `sfx-ctl` and by the tests.
+//! - `paths`: where the files and the pipe live.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod client;
 pub mod layout;
 mod mapping;
+pub mod paths;
+pub mod protocol;
 
 pub use mapping::{IpcError, SharedFile};

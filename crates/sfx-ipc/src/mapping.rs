@@ -44,20 +44,39 @@ impl SharedFile {
         if file.metadata()?.len() < size as u64 {
             file.set_len(size as u64)?;
         }
-        let map = MmapRaw::map_raw(&file)?;
-        if map.len() < size {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "the file is too small").into());
-        }
-        let shared = Self { map };
+        let shared = Self::map(&file)?;
 
         let header = &shared.block().header;
-        match header.magic.load(Acquire) {
-            0 => {
-                header.layout_version.store(LAYOUT_VERSION, Release);
-                let _ = header.magic.compare_exchange(0, MAGIC, Release, Acquire);
-            }
-            MAGIC => {}
-            found => return Err(IpcError::BadMagic { found }),
+        if header.magic.load(Acquire) == 0 {
+            header.layout_version.store(LAYOUT_VERSION, Release);
+            let _ = header.magic.compare_exchange(0, MAGIC, Release, Acquire);
+        }
+        shared.check_header()?;
+        Ok(shared)
+    }
+
+    /// Opens a file the engine already prepared; never creates or resizes anything. A missing
+    /// file is `Io` with `NotFound`: the tray reads that as "the engine is not running".
+    pub fn open_existing(path: &Path) -> Result<Self, IpcError> {
+        let file = OpenOptions::new().read(true).write(true).open(path)?;
+        let shared = Self::map(&file)?;
+        shared.check_header()?;
+        Ok(shared)
+    }
+
+    fn map(file: &std::fs::File) -> Result<Self, IpcError> {
+        let map = MmapRaw::map_raw(file)?;
+        if map.len() < size_of::<SharedBlock>() {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "the file is too small").into());
+        }
+        Ok(Self { map })
+    }
+
+    fn check_header(&self) -> Result<(), IpcError> {
+        let header = &self.block().header;
+        let magic = header.magic.load(Acquire);
+        if magic != MAGIC {
+            return Err(IpcError::BadMagic { found: magic });
         }
         let found = header.layout_version.load(Acquire);
         if found != LAYOUT_VERSION {
@@ -66,11 +85,11 @@ impl SharedFile {
                 expected: LAYOUT_VERSION,
             });
         }
-        Ok(shared)
+        Ok(())
     }
 
     pub fn block(&self) -> &SharedBlock {
-        // SAFETY: `open_or_create` checked that the mapping holds at least
+        // SAFETY: `map` checked that the mapping holds at least
         // `size_of::<SharedBlock>()` bytes, and a mapping starts on a page boundary, which
         // satisfies the block's alignment of 8. The mapping lives as long as `self`. Every field
         // of `SharedBlock` is an atomic, so another process writing to the same memory while we
@@ -180,6 +199,34 @@ mod tests {
             "{error}"
         );
         assert_eq!(fs::read(dir.file()).unwrap(), bytes);
+    }
+
+    #[test]
+    fn opening_an_existing_file_never_creates_one() {
+        let dir = TempDir::new("existing-missing");
+        let error = SharedFile::open_existing(&dir.file()).unwrap_err();
+        assert!(
+            matches!(&error, IpcError::Io(e) if e.kind() == std::io::ErrorKind::NotFound),
+            "{error}"
+        );
+        assert!(!dir.file().exists());
+    }
+
+    #[test]
+    fn opening_an_existing_file_sees_what_the_engine_wrote() {
+        let dir = TempDir::new("existing-ok");
+        let engine = SharedFile::open_or_create(&dir.file()).unwrap();
+        engine.block().status.heartbeat.store(7, Release);
+        let tray = SharedFile::open_existing(&dir.file()).unwrap();
+        assert_eq!(tray.block().status.heartbeat.load(Acquire), 7);
+    }
+
+    #[test]
+    fn an_empty_file_is_not_a_block_for_open_existing() {
+        let dir = TempDir::new("existing-empty");
+        fs::write(dir.file(), b"").unwrap();
+        assert!(SharedFile::open_existing(&dir.file()).is_err());
+        assert_eq!(fs::metadata(dir.file()).unwrap().len(), 0);
     }
 
     #[test]

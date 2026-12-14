@@ -92,6 +92,20 @@ fn set_band_field(band: &mut Band, field: Field, value: f32) {
 /// Every parameter of a node with an id that can be moved live, by its path: `<id>.gain_db`
 /// for a preamp, `<id>.balance`, and `<id>.band<N>.freq`, `.gain_db` and `.q` for an EQ band
 /// (counting from 0, and only the fields that band type has).
+fn sorted_paths(targets: &HashMap<String, Target>) -> Vec<String> {
+    let mut paths: Vec<String> = targets.keys().cloned().collect();
+    paths.sort();
+    paths
+}
+
+impl Config {
+    /// The paths of the parameters of this config that can be moved live, sorted: the
+    /// `id`-named nodes only (see `Controller`). The tray uses it to validate `set`.
+    pub fn live_paths(&self) -> Vec<String> {
+        sorted_paths(&targets_of(self))
+    }
+}
+
 fn targets_of(config: &Config) -> HashMap<String, Target> {
     let mut targets = HashMap::new();
     for (node, entry) in config.chain.iter().enumerate() {
@@ -187,9 +201,7 @@ impl Controller {
 
     /// The paths of the parameters that can be moved live, sorted.
     pub fn paths(&self) -> Vec<String> {
-        let mut paths: Vec<String> = self.targets.keys().cloned().collect();
-        paths.sort();
-        paths
+        sorted_paths(&self.targets)
     }
 
     /// Lays a live value over the config. `false` (and nothing stored) for a path that does
@@ -273,6 +285,20 @@ mod tests {
             Update::Changes(changes) => changes,
             other => panic!("expected changes, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_config_names_its_live_paths_without_a_controller() {
+        let config = Config::parse(NAMED).unwrap();
+        assert_eq!(config.live_paths(), controller(NAMED).paths());
+    }
+
+    #[test]
+    fn a_config_without_ids_has_no_live_paths() {
+        let config =
+            Config::parse(r#"{ "version": 1, "chain": [ { "type": "preamp", "gain_db": -1 } ] }"#)
+                .unwrap();
+        assert!(config.live_paths().is_empty());
     }
 
     #[test]

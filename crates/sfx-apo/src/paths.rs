@@ -6,9 +6,7 @@ use std::sync::OnceLock;
 static CONFIG_OVERRIDE: OnceLock<PathBuf> = OnceLock::new();
 
 fn root() -> PathBuf {
-    let base = std::env::var_os("ProgramData")
-        .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
-    base.join("system-audio-fx")
+    sfx_ipc::paths::root()
 }
 
 /// The config file the APO reads: `%ProgramData%\system-audio-fx\config\config.json`.
