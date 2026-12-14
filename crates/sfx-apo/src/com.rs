@@ -6,6 +6,7 @@ use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 use std::slice;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_NOTIMPL, E_POINTER, HANDLE};
@@ -26,6 +27,7 @@ use windows::core::{GUID, Interface, Ref, Result, implement};
 
 use crate::engine::EngineEffect;
 use crate::fpu::DenormalGuard;
+use crate::paths::EndpointFiles;
 use crate::processor::{Format, Processor};
 use crate::timing::Timing;
 use crate::{log, paths};
@@ -104,16 +106,19 @@ pub(crate) struct Apo {
     /// Set in `LockForProcess`, used for the timing summary.
     ticks_per_second: AtomicU64,
     sample_rate: AtomicU32,
+    /// Learns its endpoint in `Initialize`; the engine asks it for the file names (D-49).
+    files: Arc<EndpointFiles>,
 }
 
 impl Apo {
     pub(crate) fn new() -> Self {
         LIVE_OBJECTS.fetch_add(1, Ordering::SeqCst);
         log::debug("APO created");
+        let files = Arc::new(EndpointFiles::default());
         Self {
             state: SharedCell(UnsafeCell::new(State {
                 processor: Processor::new(Box::new(
-                    EngineEffect::new(paths::config_path()).with_live_file(paths::live_path()),
+                    EngineEffect::new(paths::config_path()).with_files(Arc::clone(&files)),
                 )),
                 channels: 0,
                 max_frames: 0,
@@ -123,6 +128,7 @@ impl Apo {
             timing: Timing::default(),
             ticks_per_second: AtomicU64::new(0),
             sample_rate: AtomicU32::new(0),
+            files,
         }
     }
 }
@@ -234,8 +240,11 @@ impl IAudioProcessingObject_Impl for Apo_Impl {
         })
     }
 
-    fn Initialize(&self, cbdatasize: u32, _pbydata: *const u8) -> Result<()> {
+    fn Initialize(&self, cbdatasize: u32, pbydata: *const u8) -> Result<()> {
         log::debug(&format!("Initialize ({cbdatasize} bytes of data)"));
+        if let Some(id) = crate::endpoint::endpoint_id(cbdatasize, pbydata) {
+            self.files.set_endpoint(id);
+        }
         Ok(())
     }
 

@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -15,7 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::app::{App, Outcome};
 use crate::log;
-use crate::menu::{AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, action_for, preset_id};
+use crate::menu::{
+    AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, PresetItem, Presets, action_for, preset_id,
+};
 
 /// How often the presets folder is looked at (D-59).
 const REFRESH: Duration = Duration::from_secs(2);
@@ -90,17 +92,27 @@ fn refresh(app: &App, tray: &TrayIcon, shown: &mut MenuModel) {
 
 fn build_menu(model: &MenuModel) -> Result<Menu, tray_icon::menu::Error> {
     let menu = Menu::new();
-    if model.presets.is_empty() {
-        menu.append(&MenuItem::new("(no presets)", false, None))?;
-    }
-    for preset in &model.presets {
-        menu.append(&CheckMenuItem::with_id(
-            preset_id(&preset.name),
-            &preset.name,
-            true,
-            preset.current,
-            None,
-        ))?;
+    match &model.presets {
+        Presets::Flat(presets) => {
+            if presets.is_empty() {
+                menu.append(&MenuItem::new("(no presets)", false, None))?;
+            }
+            for preset in presets {
+                menu.append(&preset_item(None, preset))?;
+            }
+        }
+        Presets::PerDevice(devices) => {
+            for device in devices {
+                let submenu = Submenu::new(device.label(), true);
+                if device.presets.is_empty() {
+                    submenu.append(&MenuItem::new("(no presets)", false, None))?;
+                }
+                for preset in &device.presets {
+                    submenu.append(&preset_item(Some(&device.id), preset))?;
+                }
+                menu.append(&submenu)?;
+            }
+        }
     }
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&MenuItem::with_id(
@@ -119,6 +131,16 @@ fn build_menu(model: &MenuModel) -> Result<Menu, tray_icon::menu::Error> {
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&MenuItem::with_id(EXIT_ID, "Exit", true, None))?;
     Ok(menu)
+}
+
+fn preset_item(device: Option<&str>, preset: &PresetItem) -> CheckMenuItem {
+    CheckMenuItem::with_id(
+        preset_id(device, &preset.name),
+        &preset.name,
+        true,
+        preset.current,
+        None,
+    )
 }
 
 /// Waits a little for input, then hands every waiting window message to its window (the icon's

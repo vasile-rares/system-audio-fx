@@ -21,6 +21,8 @@ pub mod method {
     pub const PRESETS: &str = "presets";
     pub const PRESET_APPLY: &str = "preset_apply";
     pub const SAVE: &str = "save";
+    pub const DEVICES: &str = "devices";
+    pub const DEVICE_RESET: &str = "device_reset";
 }
 
 pub mod code {
@@ -35,6 +37,10 @@ pub mod code {
     pub const BAD_NAME: &str = "bad_name";
     pub const PRESET_NOT_FOUND: &str = "preset_not_found";
     pub const PRESET_EXISTS: &str = "preset_exists";
+    /// The request names an endpoint the tray does not manage.
+    pub const UNKNOWN_ENDPOINT: &str = "unknown_endpoint";
+    /// No endpoint was named and the tray cannot tell which one is meant (D-60).
+    pub const NO_ENDPOINT: &str = "no_endpoint";
     pub const BAD_PRESET: &str = "bad_preset";
     pub const INTERNAL: &str = "internal";
 }
@@ -69,6 +75,27 @@ pub struct Request {
     pub method: String,
     #[serde(default)]
     pub params: Value,
+    /// The endpoint (its GUID) the command is for. Without it the tray picks one: the Windows
+    /// default device if it is managed, else the only managed one (D-60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+}
+
+impl Request {
+    pub fn new(id: u64, method: &str, params: Value) -> Self {
+        Self {
+            id,
+            method: method.into(),
+            params,
+            endpoint: None,
+        }
+    }
+
+    #[must_use]
+    pub fn for_endpoint(mut self, endpoint: Option<&str>) -> Self {
+        self.endpoint = endpoint.map(str::to_string);
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,6 +173,9 @@ pub struct LiveValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EndpointStatus {
     pub id: String,
+    /// The device's name in Windows, when the tray knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub engine: EngineState,
     pub sample_rate: u32,
     pub channels: u32,
@@ -163,6 +193,7 @@ impl EndpointStatus {
     pub fn not_running(id: &str) -> Self {
         Self {
             id: id.into(),
+            name: None,
             engine: EngineState::NotRunning,
             sample_rate: 0,
             channels: 0,
@@ -174,6 +205,32 @@ impl EndpointStatus {
             live: Vec::new(),
         }
     }
+}
+
+/// One endpoint the tray manages (it has our APO registered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceEntry {
+    pub id: String,
+    pub name: String,
+    /// The Windows default playback device.
+    pub is_default: bool,
+    /// The endpoint has a config file of its own; otherwise it follows `config.json`.
+    pub own_config: bool,
+    /// The preset the last `preset_apply` put in its file, while the file still means it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DevicesResult {
+    pub devices: Vec<DeviceEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceResetResult {
+    pub id: String,
+    /// `false` when the endpoint had no file of its own.
+    pub removed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -285,6 +342,17 @@ mod tests {
     }
 
     #[test]
+    fn a_request_may_name_an_endpoint_and_leaves_it_out_when_it_does_not() {
+        let request: Request =
+            serde_json::from_str(r#"{"id":3,"method":"status","endpoint":"c9e8"}"#).unwrap();
+        assert_eq!(request.endpoint.as_deref(), Some("c9e8"));
+        let plain = serde_json::to_value(Request::new(1, "status", Value::Null)).unwrap();
+        assert!(plain.get("endpoint").is_none());
+        let named = Request::new(1, "set", Value::Null).for_endpoint(Some("abc"));
+        assert_eq!(serde_json::to_value(&named).unwrap()["endpoint"], "abc");
+    }
+
+    #[test]
     fn a_request_without_an_id_is_refused() {
         assert!(serde_json::from_str::<Request>(r#"{"method":"status"}"#).is_err());
     }
@@ -331,6 +399,7 @@ mod tests {
         let status = StatusResult {
             endpoints: vec![EndpointStatus {
                 id: "default".into(),
+                name: Some("Headphones".into()),
                 engine: EngineState::Active,
                 sample_rate: 48_000,
                 channels: 2,
@@ -361,6 +430,22 @@ mod tests {
         let value = serde_json::to_value(&endpoint).unwrap();
         assert_eq!(value["engine"], "not_running");
         assert!(value.get("meters").is_none());
+    }
+
+    #[test]
+    fn a_device_without_a_preset_has_no_preset_field() {
+        let device = DeviceEntry {
+            id: "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7".into(),
+            name: "HyperX Cloud 2".into(),
+            is_default: true,
+            own_config: false,
+            preset: None,
+        };
+        let value = serde_json::to_value(&device).unwrap();
+        assert!(value.get("preset").is_none());
+        assert_eq!(value["is_default"], true);
+        let text = serde_json::to_string(&device).unwrap();
+        assert_eq!(serde_json::from_str::<DeviceEntry>(&text).unwrap(), device);
     }
 
     #[test]

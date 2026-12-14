@@ -12,8 +12,8 @@
 use std::collections::HashMap;
 use std::fs;
 use std::io;
-use std::path::PathBuf;
-use std::sync::mpsc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -25,6 +25,7 @@ use sfx_ipc::layout::key_hash;
 
 use crate::live::{LiveLink, Publisher};
 use crate::log;
+use crate::paths::EndpointFiles;
 
 /// How often the control thread looks at the config file (about the longest delay of a reload).
 pub const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -53,46 +54,75 @@ fn stamp(path: &std::path::Path) -> Option<Stamp> {
     })
 }
 
-/// Reads the config file when it is new.
-struct ConfigReloader {
+/// A config file as it was when it was last looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Seen {
     path: PathBuf,
-    /// The file as it was when it was last read; `None` while there is no file.
-    last: Option<Stamp>,
+    stamp: Stamp,
+}
+
+/// Reads the config file when it is new. With several candidate files the first that exists is
+/// the config, so a file that appears or disappears also changes which one is read (D-49).
+struct ConfigReloader {
+    /// Most specific first: `config\<endpoint-id>.json`, then `config.json`.
+    paths: Vec<PathBuf>,
+    /// The file that was last read; `None` while none of the candidates exists.
+    last: Option<Seen>,
 }
 
 impl ConfigReloader {
+    #[cfg(test)]
     fn new(path: PathBuf) -> Self {
-        Self { path, last: None }
+        Self::with_candidates(vec![path])
+    }
+
+    fn with_candidates(paths: Vec<PathBuf>) -> Self {
+        Self { paths, last: None }
+    }
+
+    /// The first candidate that exists, with its stamp.
+    fn locate(&self) -> Option<Seen> {
+        self.paths.iter().find_map(|path| {
+            stamp(path).map(|stamp| Seen {
+                path: path.clone(),
+                stamp,
+            })
+        })
     }
 
     /// The config in the file as it is now. `None` when there is no usable file: the audio
     /// then passes unchanged (D-35).
     fn load_initial(&mut self) -> Option<Config> {
-        self.last = stamp(&self.path);
-        if self.last.is_none() {
+        self.last = self.locate();
+        let Some(seen) = &self.last else {
+            let wanted: Vec<_> = self.paths.iter().map(|p| p.display().to_string()).collect();
             log::info(&format!(
-                "no config file at {}: the audio passes unchanged until one is written",
-                self.path.display()
+                "no config file ({}): the audio passes unchanged until one is written",
+                wanted.join(" or ")
             ));
             return None;
-        }
-        self.load()
+        };
+        log::info(&format!("config file: {}", seen.path.display()));
+        self.load(&seen.path)
     }
 
-    /// A new config when the file has changed since the last look. A file that cannot be used
-    /// (broken, unreadable, removed) gives `None` and the last good graph keeps running.
+    /// A new config when the file has changed since the last look, or when another candidate
+    /// has become the first that exists. A file that cannot be used (broken, unreadable, none
+    /// left) gives `None` and the last good graph keeps running.
     fn poll(&mut self) -> Option<Config> {
-        let now = stamp(&self.path);
+        let now = self.locate();
         if now == self.last {
             return None;
         }
-        let removed = now.is_none();
-        self.last = now;
-        if removed {
+        let previous = std::mem::replace(&mut self.last, now.clone());
+        let Some(seen) = now else {
             log::warn("the config file was removed: keeping the last graph");
             return None;
+        };
+        if previous.is_some_and(|before| before.path != seen.path) {
+            log::info(&format!("config file is now {}", seen.path.display()));
         }
-        self.load()
+        self.load(&seen.path)
     }
 
     /// Makes the next `poll` read the file again (used when a graph could not be delivered).
@@ -100,11 +130,11 @@ impl ConfigReloader {
         self.last = None;
     }
 
-    fn load(&self) -> Option<Config> {
-        let text = match fs::read_to_string(&self.path) {
+    fn load(&self, path: &Path) -> Option<Config> {
+        let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) => {
-                log::error(&format!("cannot read {}: {error}", self.path.display()));
+                log::error(&format!("cannot read {}: {error}", path.display()));
                 return None;
             }
         };
@@ -113,7 +143,7 @@ impl ConfigReloader {
             Err(error) => {
                 log::error(&format!(
                     "{} is not usable, keeping the last graph: {error}",
-                    self.path.display()
+                    path.display()
                 ));
                 None
             }
@@ -282,6 +312,9 @@ pub struct EngineEffect {
     path: PathBuf,
     /// The shared memory file shared with the tray; none means no live values.
     live_path: Option<PathBuf>,
+    /// The file names of one endpoint, known only after `Initialize`; when set, it decides the
+    /// config and shared files at `prepare` instead of `path` and `live_path`.
+    files: Option<Arc<EndpointFiles>>,
     interval: Duration,
     runner: Option<Runner>,
     /// Where the audio thread writes levels and counters.
@@ -303,6 +336,7 @@ impl EngineEffect {
         Self {
             path,
             live_path: None,
+            files: None,
             interval: POLL_INTERVAL,
             runner: None,
             publisher: None,
@@ -318,6 +352,14 @@ impl EngineEffect {
         self
     }
 
+    /// Takes the config and shared file names from `files` each time the stream starts, so an
+    /// endpoint learned in `Initialize` is used (D-49).
+    #[must_use]
+    pub fn with_files(mut self, files: Arc<EndpointFiles>) -> Self {
+        self.files = Some(files);
+        self
+    }
+
     /// Looks at the file this often instead of every 500 ms (for tests).
     #[must_use]
     pub fn with_poll_interval(mut self, interval: Duration) -> Self {
@@ -329,13 +371,16 @@ impl EngineEffect {
 impl Effect for EngineEffect {
     fn prepare(&mut self, config: StreamConfig) {
         self.release();
-        let live = self
-            .live_path
+        let (candidates, live_path) = match &self.files {
+            Some(files) => (files.config_paths(), Some(files.live_path())),
+            None => (vec![self.path.clone()], self.live_path.clone()),
+        };
+        let live = live_path
             .as_deref()
             .and_then(|path| LiveLink::open(path, config));
         self.publisher = live.as_ref().map(LiveLink::publisher);
 
-        let mut reloader = ConfigReloader::new(self.path.clone());
+        let mut reloader = ConfigReloader::with_candidates(candidates);
         let mut controller = Controller::new(config);
         let initial = reloader
             .load_initial()
@@ -640,6 +685,78 @@ mod tests {
             reloader.poll().is_some(),
             "a new file after removal is loaded"
         );
+    }
+
+    // --- a file per endpoint (M4 step 4) ---
+
+    fn endpoint_file(dir: &TempDir) -> PathBuf {
+        dir.0.join("endpoint.json")
+    }
+
+    fn parsed(gain_db: &str) -> Config {
+        Config::parse(&gain_config(gain_db)).unwrap()
+    }
+
+    fn endpoint_reloader(dir: &TempDir) -> ConfigReloader {
+        ConfigReloader::with_candidates(vec![endpoint_file(dir), dir.config()])
+    }
+
+    #[test]
+    fn the_endpoint_file_is_read_before_the_default() {
+        let dir = TempDir::new("endpoint-first");
+        write(&dir.config(), &gain_config("-12"));
+        write(&endpoint_file(&dir), &gain_config(MINUS_6_DB));
+        let mut reloader = endpoint_reloader(&dir);
+        assert_eq!(reloader.load_initial(), Some(parsed(MINUS_6_DB)));
+        assert!(reloader.poll().is_none(), "nothing changed");
+
+        write(&dir.config(), &gain_config("-3"));
+        assert!(
+            reloader.poll().is_none(),
+            "the default is not looked at while the endpoint has a file"
+        );
+    }
+
+    #[test]
+    fn without_an_endpoint_file_the_default_is_read() {
+        let dir = TempDir::new("endpoint-default");
+        write(&dir.config(), &gain_config("-12"));
+        let mut reloader = endpoint_reloader(&dir);
+        assert_eq!(reloader.load_initial(), Some(parsed("-12")));
+
+        write(&dir.config(), &gain_config("-3"));
+        assert_eq!(reloader.poll(), Some(parsed("-3")));
+    }
+
+    #[test]
+    fn an_endpoint_file_that_appears_takes_over_and_one_that_goes_gives_the_default_back() {
+        let dir = TempDir::new("endpoint-switch");
+        write(&dir.config(), &gain_config("-12"));
+        let mut reloader = endpoint_reloader(&dir);
+        assert!(reloader.load_initial().is_some());
+
+        write(&endpoint_file(&dir), &gain_config(MINUS_6_DB));
+        assert_eq!(reloader.poll(), Some(parsed(MINUS_6_DB)));
+        assert!(reloader.poll().is_none());
+
+        fs::remove_file(endpoint_file(&dir)).unwrap();
+        assert_eq!(
+            reloader.poll(),
+            Some(parsed("-12")),
+            "back to the default file"
+        );
+    }
+
+    #[test]
+    fn with_no_candidate_left_the_last_graph_stays() {
+        let dir = TempDir::new("endpoint-none");
+        write(&endpoint_file(&dir), &gain_config(MINUS_6_DB));
+        let mut reloader = endpoint_reloader(&dir);
+        assert!(reloader.load_initial().is_some());
+
+        fs::remove_file(endpoint_file(&dir)).unwrap();
+        assert!(reloader.poll().is_none());
+        assert!(reloader.poll().is_none());
     }
 
     // --- the shared memory (M4 step 1) ---

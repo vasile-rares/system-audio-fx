@@ -565,9 +565,13 @@ endpoint's file from the rules, so two devices playing at once get their own cha
 manages endpoints that have our CLSID in `FxProperties` (read-only registry check; the install
 service takes over in M5). With no live APO for an endpoint the tray still works: it writes files
 and presets, live commands answer `engine_not_running` and `status` shows the endpoint as
-inactive (D-03: audio never depends on the tray). **To verify in step 4:** that the APO can find
-its endpoint ID at `Initialize`; if not, ask the owner for the fallback (the tray rewrites one
-`config.json` when the default device changes). Rejected: that fallback as the first choice (all
+inactive (D-03: audio never depends on the tray). **Verified by the step 4 spike (desktop,
+HyperX, EFX, 2026-12-14):** Windows passes `APOInitSystemEffects3` (80 bytes) and its
+`pAPOEndpointProperties` holds `{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},4` (`PKEY_AudioEndpoint_GUID`)
+= `{C9E83F64-...}`, exactly the key under `MMDevices\...\Render`. Not the ID: property
+`{24DBB0FC-...},0` also looks like `{0.0.0.00000000}.{guid}` but is another GUID. Collection item 1
+also has the right ID, but `nSoftwareIoDeviceInCollection` is 0 there, so the property is the
+source to use. The fallback below is not needed. Rejected: that fallback as the first choice (all
 active devices would share one chain), managing every active render endpoint (a rule would seem to
 work where the APO is not installed), queuing live commands for later (more code for a rare case).
 
@@ -804,6 +808,39 @@ menu applied it (`preset list` then marked `Flat`); "Start with Windows" wrote
 `save "Test2"` from `sfx-ctl` worked while the tray ran. The owner then confirmed the rest as
 good: the icon (placeholder) and its tooltip, `Test2` showing up in the menu by itself,
 "Open presets folder", and the second start doing nothing visible. M4 step 3 is done.
+
+### D-60 · M4 step 4: a file per endpoint, a target for every command, rules by hand (refines D-49)
+Decided with `/grilling` (12 questions) after the spike of D-49. **The APO** keeps the GUID from
+`PKEY_AudioEndpoint_GUID` (lowercase, no braces, validated so it can never carry a path into a file
+name) and, when the stream starts, reads `config\<guid>.json` if it exists, else `config.json`; it
+looks every 500 ms and switches, with the usual graph crossfade, when the first appears or goes
+(`ConfigReloader` over a list of candidates). Its shared file is `run\<guid>.bin`; without an ID
+it keeps `config.json` and `run\default.bin`. **The tray** manages the active endpoints that
+have our CLSID in any `FxProperties` slot (a read-only registry scan on demand, no watcher).
+Every command works on one **target**: the endpoint the request names (optional `endpoint` field,
+protocol still version 1, `--device` in `sfx-ctl`), else the Windows default playback device if
+it is managed, else the only managed one, else `no_endpoint`; with no managed endpoint the target
+is the shared `default` files, so the tray still works before anything is registered. Files are
+made lazily (`preset apply`, `save`, a rule), `sfx-ctl device reset` deletes one, `status` lists
+every managed endpoint (`not_running` when idle) and `devices` lists them with their config and
+preset. `tray.json` keeps `devices.<guid>.current_preset` and `rules: [{device, preset}]`, written by
+hand; a rule is applied at tray start only to a plugged-in managed endpoint with no file of its own
+(a starting point, not a law). The menu is flat with one endpoint, a submenu per endpoint with two or
+more. Rejected: the fallback of D-49 (one `config.json` rewritten when the default device changes,
+not needed: the ID is there), the long device ID `{0.0.0.00000000}.{guid}` as a file name (needs
+encoding; its GUID is the same), a watcher on the registry (one more thread for a rare case), copying
+`config.json` to every endpoint at start (editing `config.json` would stop doing anything),
+applying rules at every start (a `save` would be lost), commands for rules (`sfx-ctl rule`, later with
+the interface), an error instead of the shared files when no endpoint is managed.
+**Verified on the desktop (HyperX Cloud 2, EFX, release build):** `endpoint: c9e83f64-...` in `apo.log`
+at `Initialize`; `run\c9e83f64-....bin` made; a file created by hand and then by `preset apply` was
+taken in within 0.5 s and the removal gave `config.json` back (`config file is now ...`); `sfx-ctl
+device list`, `status` (name, meters), `params` and `set` (live value in `status` and `apo.log`) and
+`clear` all worked on the endpoint; after a restart of the tray the rule applied `Bass boost` to
+the endpoint without a file (`rule: preset "Bass boost" applied to HyperX Cloud 2`) and `tray.json`
+kept the rule when the tray rewrote it. Not run: the submenu (one endpoint only; covered by tests),
+two endpoints at once and `device reset` on an existing file (covered by tests; step 7 does the
+real one).
 
 ## Open
 

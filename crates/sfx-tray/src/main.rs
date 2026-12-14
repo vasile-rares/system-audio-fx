@@ -6,11 +6,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use anyhow::Context;
 use sfx_ipc::paths::PIPE_NAME;
 use sfx_tray::app::App;
 use sfx_tray::autostart::Autostart;
+use sfx_tray::devices::SystemDevices;
 use sfx_tray::instance::{SingleInstance, TRAY_MUTEX};
 use sfx_tray::presets::PresetStore;
 use sfx_tray::server::ServerHandle;
@@ -44,12 +46,17 @@ fn run() -> anyhow::Result<()> {
         ));
     }
 
-    let server = ServerHandle::spawn(PIPE_NAME, Service::new(locations.clone()))
+    let service = || Service::new(locations.clone()).with_devices(Arc::new(SystemDevices));
+    for line in service().apply_rules() {
+        log::info(&line);
+    }
+
+    let server = ServerHandle::spawn(PIPE_NAME, service())
         .with_context(|| format!("cannot listen on {PIPE_NAME}"))?;
     log::info(&format!("listening on {PIPE_NAME}"));
 
     let app = App::new(
-        Service::new(locations.clone()),
+        service(),
         locations,
         Autostart::system(),
         std::env::current_exe().context("cannot find the program's own path")?,

@@ -5,7 +5,11 @@ use std::path::PathBuf;
 /// The pipe the tray listens on (D-48).
 pub const PIPE_NAME: &str = r"\\.\pipe\system-audio-fx";
 
-/// The endpoint name used until the APO learns its endpoint ID (M4 step 4).
+/// The APO's class ID (lowercase, no braces): what the registration writes under an endpoint's
+/// `FxProperties`, and what the tray looks for to know which endpoints it manages (D-49).
+pub const APO_CLSID: &str = "c2f56748-6e41-4ea0-be72-fb8c8ce9a401";
+
+/// The endpoint name used by an APO that could not learn its endpoint ID (D-49, D-60).
 pub const DEFAULT_ENDPOINT: &str = "default";
 
 pub fn root() -> PathBuf {
@@ -14,9 +18,36 @@ pub fn root() -> PathBuf {
     base.join("system-audio-fx")
 }
 
-/// `%ProgramData%\system-audio-fx\config\config.json`.
+/// `%ProgramData%\system-audio-fx\config`.
+pub fn config_dir() -> PathBuf {
+    root().join("config")
+}
+
+/// `%ProgramData%\system-audio-fx\config\config.json`: the default for every endpoint that has
+/// no file of its own.
 pub fn config_path() -> PathBuf {
-    root().join("config").join("config.json")
+    config_dir().join("config.json")
+}
+
+/// `config\<endpoint>.json`: the config of one endpoint (D-49). `endpoint` is the lowercase GUID
+/// from `normalize_endpoint_id`.
+pub fn endpoint_config_path(endpoint: &str) -> PathBuf {
+    config_dir().join(format!("{endpoint}.json"))
+}
+
+/// An endpoint's ID the way every file name uses it: the GUID of its `MMDevices` key, lowercase,
+/// without braces (D-60). `None` when `text` is not a GUID, so a name can never carry a path
+/// separator into a file name.
+pub fn normalize_endpoint_id(text: &str) -> Option<String> {
+    let guid = text.trim().trim_start_matches('{').trim_end_matches('}');
+    let groups: Vec<&str> = guid.split('-').collect();
+    let shape = [8, 4, 4, 4, 12];
+    let valid = groups.len() == shape.len()
+        && groups
+            .iter()
+            .zip(shape)
+            .all(|(group, len)| group.len() == len && group.bytes().all(|b| b.is_ascii_hexdigit()));
+    valid.then(|| guid.to_ascii_lowercase())
 }
 
 /// `%ProgramData%\system-audio-fx\run`: the shared files of the running engines.
@@ -50,6 +81,47 @@ mod tests {
         assert!(run_dir().ends_with(r"system-audio-fx\run"));
         assert!(presets_dir().ends_with(r"system-audio-fx\presets"));
         assert!(tray_path().ends_with(r"system-audio-fx\tray.json"));
+    }
+
+    #[test]
+    fn an_endpoint_has_its_own_config_file_next_to_the_default() {
+        let path = endpoint_config_path("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7");
+        assert!(
+            path.ends_with(r"system-audio-fx\config\c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7.json")
+        );
+        assert_eq!(path.parent(), config_path().parent());
+    }
+
+    #[test]
+    fn an_endpoint_id_is_a_lowercase_guid_without_braces() {
+        let want = Some("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7".to_string());
+        assert_eq!(
+            normalize_endpoint_id("{C9E83F64-F4FB-4F1D-BD20-5F7B69587FC7}"),
+            want
+        );
+        assert_eq!(
+            normalize_endpoint_id("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7"),
+            want
+        );
+        assert_eq!(
+            normalize_endpoint_id("  {c9e83f64-F4FB-4f1d-bd20-5f7b69587fc7} "),
+            want
+        );
+    }
+
+    #[test]
+    fn what_is_not_a_guid_is_not_an_endpoint_id() {
+        for bad in [
+            "",
+            "default",
+            "{0.0.0.00000000}.{c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7}",
+            "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc",
+            "c9e83f64-f4fb-4f1d-bd20-5f7b69587fcg",
+            r"..\..\evil-0000-0000-0000-000000000000",
+            "c9e83f64f4fb4f1dbd205f7b69587fc7",
+        ] {
+            assert_eq!(normalize_endpoint_id(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

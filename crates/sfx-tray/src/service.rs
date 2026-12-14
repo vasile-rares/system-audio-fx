@@ -1,10 +1,17 @@
 //! The commands the tray answers on the pipe, without any I/O of the pipe itself.
 //!
+//! Every command works on one endpoint, its **target** (D-60): the one the request names, else
+//! the Windows default playback device if the tray manages it, else the only managed endpoint.
+//! With no managed endpoint at all the target is `default`: the shared `config.json` and
+//! `run\default.bin`, as before M4 step 4.
+//!
 //! `Service::handle` is blocking (it reads files and waits a few milliseconds to see whether an
 //! engine's heartbeat moves), so the server runs it on a blocking-pool thread.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::time::Duration;
 
@@ -13,14 +20,16 @@ use sfx_engine::Config;
 use sfx_ipc::layout::{
     LiveCursor, METER_CHANNELS, MODE_ACTIVE, MODE_BYPASS, MODE_FAULTED, MODE_STOPPED, key_hash,
 };
-use sfx_ipc::paths::{self, DEFAULT_ENDPOINT};
+use sfx_ipc::paths::{self, DEFAULT_ENDPOINT, normalize_endpoint_id};
 use sfx_ipc::protocol::{
-    ClearResult, EndpointStatus, EngineState, LiveValue, Meters, ParamsResult, PresetApplied,
-    PresetEntry, PresetParams, PresetsResult, Request, Response, SaveParams, SaveResult,
-    SaveTarget, SetParams, SetResult, StatusResult, code, method,
+    ClearResult, DeviceEntry, DeviceResetResult, DevicesResult, EndpointStatus, EngineState,
+    LiveValue, Meters, ParamsResult, PresetApplied, PresetEntry, PresetParams, PresetsResult,
+    Request, Response, SaveParams, SaveResult, SaveTarget, SetParams, SetResult, StatusResult,
+    code, method,
 };
 use sfx_ipc::{IpcError, SharedFile};
 
+use crate::devices::{Device, DeviceSource, NoDevices};
 use crate::files::write_atomic;
 use crate::presets::{PresetError, PresetStore};
 use crate::state::TrayState;
@@ -32,6 +41,9 @@ const DEFAULT_PROBE: Duration = Duration::from_millis(40);
 /// Where the tray's files are.
 #[derive(Debug, Clone)]
 pub struct Locations {
+    /// `config`: `config.json` and one `<endpoint-id>.json` per endpoint that has its own.
+    pub config_dir: PathBuf,
+    /// `config.json`, the default of every endpoint without a file of its own.
     pub config: PathBuf,
     pub run_dir: PathBuf,
     pub presets_dir: PathBuf,
@@ -43,6 +55,7 @@ impl Locations {
     /// The real folders under `%ProgramData%\system-audio-fx`.
     pub fn system() -> Self {
         Self {
+            config_dir: paths::config_dir(),
             config: paths::config_path(),
             run_dir: paths::run_dir(),
             presets_dir: paths::presets_dir(),
@@ -53,10 +66,50 @@ impl Locations {
     /// The same layout under another root, for tests.
     pub fn under(root: &Path) -> Self {
         Self {
+            config_dir: root.join("config"),
             config: root.join("config").join("config.json"),
             run_dir: root.join("run"),
             presets_dir: root.join("presets"),
             tray: root.join("tray.json"),
+        }
+    }
+
+    /// The config file that belongs to an endpoint alone; `default` is `config.json` itself.
+    pub fn config_of(&self, endpoint: &str) -> PathBuf {
+        if endpoint == DEFAULT_ENDPOINT {
+            self.config.clone()
+        } else {
+            self.config_dir.join(format!("{endpoint}.json"))
+        }
+    }
+
+    /// The shared memory file of an endpoint's engine.
+    pub fn live_of(&self, endpoint: &str) -> PathBuf {
+        self.run_dir.join(format!("{endpoint}.bin"))
+    }
+}
+
+/// The endpoint a command works on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    id: String,
+    name: Option<String>,
+}
+
+impl Target {
+    fn shared() -> Self {
+        Self {
+            id: DEFAULT_ENDPOINT.to_string(),
+            name: None,
+        }
+    }
+}
+
+impl From<Device> for Target {
+    fn from(device: Device) -> Self {
+        Self {
+            id: device.id,
+            name: Some(device.name),
         }
     }
 }
@@ -66,17 +119,21 @@ pub struct Service {
     locations: Locations,
     presets: PresetStore,
     probe: Duration,
+    devices: Arc<dyn DeviceSource>,
 }
 
 /// An error that goes back to the client as `{code, message}`.
 type Failure = (&'static str, String);
 
 impl Service {
+    /// A service that knows no devices: every command works on the shared default files. The
+    /// real tray adds `SystemDevices` with `with_devices`.
     pub fn new(locations: Locations) -> Self {
         Self {
             presets: PresetStore::new(locations.presets_dir.clone()),
             locations,
             probe: DEFAULT_PROBE,
+            devices: Arc::new(NoDevices),
         }
     }
 
@@ -86,59 +143,231 @@ impl Service {
         self
     }
 
+    #[must_use]
+    pub fn with_devices(mut self, devices: Arc<dyn DeviceSource>) -> Self {
+        self.devices = devices;
+        self
+    }
+
     pub fn handle(&self, request: &Request) -> Response {
         let id = request.id;
+        let endpoint = request.endpoint.as_deref();
+        let params = &request.params;
         let outcome = match request.method.as_str() {
-            method::STATUS => self.status().map(|r| Response::success(id, &r)),
-            method::PARAMS => self.params().map(|r| Response::success(id, &r)),
-            method::SET => self.set(&request.params).map(|r| Response::success(id, &r)),
-            method::CLEAR => self.clear().map(|r| Response::success(id, &r)),
-            method::PRESETS => self.presets().map(|r| Response::success(id, &r)),
+            method::STATUS => self.status(endpoint).map(|r| Response::success(id, &r)),
+            method::DEVICES => self.devices().map(|r| Response::success(id, &r)),
+            method::PARAMS => self
+                .target(endpoint)
+                .and_then(|t| self.params(&t))
+                .map(|r| Response::success(id, &r)),
+            method::SET => self
+                .target(endpoint)
+                .and_then(|t| self.set(&t, params))
+                .map(|r| Response::success(id, &r)),
+            method::CLEAR => self
+                .target(endpoint)
+                .and_then(|t| self.clear(&t))
+                .map(|r| Response::success(id, &r)),
+            method::PRESETS => self
+                .target(endpoint)
+                .and_then(|t| self.presets(&t))
+                .map(|r| Response::success(id, &r)),
             method::PRESET_APPLY => self
-                .preset_apply(&request.params)
+                .target(endpoint)
+                .and_then(|t| self.preset_apply(&t, params))
                 .map(|r| Response::success(id, &r)),
             method::SAVE => self
-                .save(&request.params)
+                .target(endpoint)
+                .and_then(|t| self.save(&t, params))
+                .map(|r| Response::success(id, &r)),
+            method::DEVICE_RESET => self
+                .target(endpoint)
+                .and_then(|t| self.device_reset(&t))
                 .map(|r| Response::success(id, &r)),
             other => Err((code::UNKNOWN_METHOD, format!("no method named {other:?}"))),
         };
         outcome.unwrap_or_else(|(code, message)| Response::failure(Some(id), code, &message))
     }
 
-    fn status(&self) -> Result<StatusResult, Failure> {
-        let names = self.live_names();
-        let opened: Vec<(String, Option<SharedFile>)> = self
-            .endpoint_ids()
+    /// Applies the rules of `tray.json` that can be applied now: the endpoint is managed (our
+    /// APO is on it and it is plugged in), it has no config file of its own yet, and the preset
+    /// is good. A rule is a starting point, not a law (D-60). One line per rule, for the log.
+    pub fn apply_rules(&self) -> Vec<String> {
+        let state = TrayState::load(&self.locations.tray);
+        let managed = self.devices.managed();
+        state
+            .rules
+            .iter()
+            .map(|rule| {
+                let Some(id) = normalize_endpoint_id(&rule.device) else {
+                    return format!("rule for {:?}: not an endpoint GUID", rule.device);
+                };
+                let Some(device) = managed.iter().find(|device| device.id == id) else {
+                    return format!("rule for {id}: not managed here or not plugged in; skipped");
+                };
+                let label = format!("{} ({id})", device.name);
+                if self.locations.config_of(&id).is_file() {
+                    return format!(
+                        "rule for {label}: it has a config file of its own; left alone"
+                    );
+                }
+                match self.apply_preset_to(&Target::from(device.clone()), &rule.preset) {
+                    Ok(()) => format!("rule: preset {:?} applied to {label}", rule.preset),
+                    Err((code, message)) => format!(
+                        "rule for {label}: preset {:?} not applied: {code}: {message}",
+                        rule.preset
+                    ),
+                }
+            })
+            .collect()
+    }
+
+    /// The endpoint a request is about (see the module comment).
+    fn target(&self, requested: Option<&str>) -> Result<Target, Failure> {
+        let managed = self.devices.managed();
+        if let Some(raw) = requested {
+            if raw == DEFAULT_ENDPOINT {
+                return Ok(Target::shared());
+            }
+            let id = normalize_endpoint_id(raw).ok_or_else(|| {
+                (
+                    code::UNKNOWN_ENDPOINT,
+                    format!("{raw:?} is not an endpoint GUID (see `devices`)"),
+                )
+            })?;
+            return managed
+                .into_iter()
+                .find(|device| device.id == id)
+                .map(Target::from)
+                .ok_or_else(|| {
+                    (
+                        code::UNKNOWN_ENDPOINT,
+                        format!("endpoint {id} is not managed here (see `devices`)"),
+                    )
+                });
+        }
+        if managed.is_empty() {
+            return Ok(Target::shared());
+        }
+        if let Some(default) = self.devices.default_id()
+            && let Some(device) = managed.iter().find(|device| device.id == default)
+        {
+            return Ok(device.clone().into());
+        }
+        let mut managed = managed.into_iter();
+        match (managed.next(), managed.next()) {
+            (Some(only), None) => Ok(only.into()),
+            _ => Err((
+                code::NO_ENDPOINT,
+                "several endpoints are managed and none is the Windows default; \
+                 name one with --device (see `devices`)"
+                    .into(),
+            )),
+        }
+    }
+
+    fn status(&self, requested: Option<&str>) -> Result<StatusResult, Failure> {
+        let targets: Vec<Target> = if requested.is_some() {
+            vec![self.target(requested)?]
+        } else {
+            let managed = self.devices.managed();
+            if managed.is_empty() {
+                vec![Target::shared()]
+            } else {
+                managed.into_iter().map(Target::from).collect()
+            }
+        };
+        let opened: Vec<(Target, Option<SharedFile>)> = targets
             .into_iter()
-            .map(|id| {
-                let file = self.open(&id).ok();
-                (id, file)
+            .map(|target| {
+                let file = self.open(&target.id).ok();
+                (target, file)
             })
             .collect();
         let beats = self.beats(opened.iter().filter_map(|(_, file)| file.as_ref()));
         let mut beats = beats.into_iter();
         let endpoints = opened
             .iter()
-            .map(|(id, file)| match file {
-                Some(file) => describe(id, file, beats.next().unwrap_or(false), &names),
-                None => EndpointStatus::not_running(id),
+            .map(|(target, file)| match file {
+                Some(file) => {
+                    let names = self.live_names(target);
+                    describe(target, file, beats.next().unwrap_or(false), &names)
+                }
+                None => EndpointStatus {
+                    name: target.name.clone(),
+                    ..EndpointStatus::not_running(&target.id)
+                },
             })
             .collect();
         Ok(StatusResult { endpoints })
     }
 
-    fn params(&self) -> Result<ParamsResult, Failure> {
-        Ok(ParamsResult {
-            params: self.read_config()?.live_paths(),
+    fn devices(&self) -> Result<DevicesResult, Failure> {
+        let default = self.devices.default_id();
+        let state = TrayState::load(&self.locations.tray);
+        let devices = self
+            .devices
+            .managed()
+            .into_iter()
+            .map(|device| {
+                let own_config = self.locations.config_of(&device.id).is_file();
+                let preset = own_config
+                    .then(|| self.current_preset(&Target::from(device.clone()), &state))
+                    .flatten();
+                DeviceEntry {
+                    is_default: default.as_deref() == Some(device.id.as_str()),
+                    id: device.id,
+                    name: device.name,
+                    own_config,
+                    preset,
+                }
+            })
+            .collect();
+        Ok(DevicesResult { devices })
+    }
+
+    /// Removes the endpoint's own config file, so it follows `config.json` again (D-60).
+    fn device_reset(&self, target: &Target) -> Result<DeviceResetResult, Failure> {
+        if target.id == DEFAULT_ENDPOINT {
+            return Err((
+                code::BAD_PARAMS,
+                "the shared default is config.json itself; there is no endpoint file to remove \
+                 (name an endpoint with --device)"
+                    .into(),
+            ));
+        }
+        let removed = match fs::remove_file(self.locations.config_of(&target.id)) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => {
+                return Err((
+                    code::INTERNAL,
+                    format!("cannot remove the endpoint's config: {error}"),
+                ));
+            }
+        };
+        let mut state = TrayState::load(&self.locations.tray);
+        state.forget_preset(&target.id);
+        let _ = state.save(&self.locations.tray);
+        self.clear_file(&target.id);
+        Ok(DeviceResetResult {
+            id: target.id.clone(),
+            removed,
         })
     }
 
-    fn set(&self, params: &serde_json::Value) -> Result<SetResult, Failure> {
+    fn params(&self, target: &Target) -> Result<ParamsResult, Failure> {
+        Ok(ParamsResult {
+            params: self.read_config(target)?.live_paths(),
+        })
+    }
+
+    fn set(&self, target: &Target, params: &serde_json::Value) -> Result<SetResult, Failure> {
         let SetParams { path, value } = parse_params(params)?;
         if !value.is_finite() {
             return Err((code::BAD_PARAMS, "the value must be a finite number".into()));
         }
-        let paths = self.read_config()?.live_paths();
+        let paths = self.read_config(target)?.live_paths();
         if !paths.contains(&path) {
             return Err((
                 code::UNKNOWN_PARAMETER,
@@ -153,47 +382,40 @@ impl Service {
             ));
         }
 
-        let files = self.alive_files();
-        let alive: Vec<&SharedFile> = files.iter().collect();
-        if alive.is_empty() {
+        let Some(file) = self.alive_file(target) else {
             return Err((
                 code::ENGINE_NOT_RUNNING,
-                "no engine is processing audio".into(),
+                "no engine is processing audio on this endpoint".into(),
             ));
-        }
-        for file in alive {
-            file.block()
-                .live
-                .set(key, value)
-                .map_err(|_| (code::TABLE_FULL, "the live table is full".to_string()))?;
-        }
+        };
+        file.block()
+            .live
+            .set(key, value)
+            .map_err(|_| (code::TABLE_FULL, "the live table is full".to_string()))?;
         Ok(SetResult { path, value })
     }
 
-    fn clear(&self) -> Result<ClearResult, Failure> {
-        self.clear_files()
+    fn clear(&self, target: &Target) -> Result<ClearResult, Failure> {
+        self.clear_file(&target.id)
             .map(|generation| ClearResult { generation })
             .ok_or((code::ENGINE_NOT_RUNNING, "no engine file exists".into()))
     }
 
-    /// Empties the live table of every existing file and raises its `generation`. Returns the
-    /// highest new generation, or `None` when there is no file.
-    fn clear_files(&self) -> Option<u32> {
-        let mut generation = None;
-        for id in self.endpoint_ids() {
-            let Ok(file) = self.open(&id) else { continue };
-            // Empty the table first, then raise the generation: the engine drops the values it
-            // holds when it sees the new generation (D-54).
-            file.block().live.clear();
-            let new = file.block().header.generation.fetch_add(1, AcqRel) + 1;
-            generation = generation.max(Some(new));
-        }
-        generation
+    /// Empties the live table of the endpoint's file and raises its `generation`. Returns the
+    /// new generation, or `None` when there is no file.
+    fn clear_file(&self, endpoint: &str) -> Option<u32> {
+        let file = self.open(endpoint).ok()?;
+        // Empty the table first, then raise the generation: the engine drops the values it
+        // holds when it sees the new generation (D-54).
+        file.block().live.clear();
+        Some(file.block().header.generation.fetch_add(1, AcqRel) + 1)
     }
 
-    fn presets(&self) -> Result<PresetsResult, Failure> {
-        let config = self.read_config().ok();
-        let remembered = TrayState::load(&self.locations.tray).current_preset;
+    fn presets(&self, target: &Target) -> Result<PresetsResult, Failure> {
+        let config = self.read_config(target).ok();
+        let remembered = TrayState::load(&self.locations.tray)
+            .current_preset(&target.id)
+            .map(str::to_string);
         let presets = self
             .presets
             .list()
@@ -217,22 +439,39 @@ impl Service {
         Ok(PresetsResult { presets })
     }
 
-    fn preset_apply(&self, params: &serde_json::Value) -> Result<PresetApplied, Failure> {
+    /// The preset last applied to the endpoint, while its own config still means it.
+    fn current_preset(&self, target: &Target, state: &TrayState) -> Option<String> {
+        let name = state.current_preset(&target.id)?;
+        let config = self.read_config(target).ok()?;
+        let (_, preset) = self.presets.read(name).ok()?;
+        (preset == config).then(|| name.to_string())
+    }
+
+    fn preset_apply(
+        &self,
+        target: &Target,
+        params: &serde_json::Value,
+    ) -> Result<PresetApplied, Failure> {
         let PresetParams { name } = parse_params(params)?;
-        let (text, _) = self.presets.read(&name).map_err(preset_failure)?;
-        write_atomic(&self.locations.config, &text)
-            .map_err(|e| (code::INTERNAL, format!("cannot write the config: {e}")))?;
-        // Remembering the name is a convenience: losing it must not fail the apply.
-        let state = TrayState {
-            current_preset: Some(name.clone()),
-            ..TrayState::load(&self.locations.tray)
-        };
-        let _ = state.save(&self.locations.tray);
-        self.clear_files();
+        self.apply_preset_to(target, &name)?;
         Ok(PresetApplied { name })
     }
 
-    fn save(&self, params: &serde_json::Value) -> Result<SaveResult, Failure> {
+    /// Writes the preset into the endpoint's own config file (making it if need be), remembers
+    /// the name and drops the live values.
+    fn apply_preset_to(&self, target: &Target, name: &str) -> Result<(), Failure> {
+        let (text, _) = self.presets.read(name).map_err(preset_failure)?;
+        write_atomic(&self.locations.config_of(&target.id), &text)
+            .map_err(|e| (code::INTERNAL, format!("cannot write the config: {e}")))?;
+        // Remembering the name is a convenience: losing it must not fail the apply.
+        let mut state = TrayState::load(&self.locations.tray);
+        state.set_current_preset(&target.id, name);
+        let _ = state.save(&self.locations.tray);
+        self.clear_file(&target.id);
+        Ok(())
+    }
+
+    fn save(&self, target: &Target, params: &serde_json::Value) -> Result<SaveResult, Failure> {
         let SaveParams { name, force } = if params.is_null() {
             SaveParams {
                 name: None,
@@ -244,8 +483,8 @@ impl Service {
         if let Some(name) = &name {
             crate::presets::check_name(name).map_err(|m| (code::BAD_NAME, m))?;
         }
-        let base = self.read_config()?;
-        let (laid, values) = self.live_values(&base);
+        let base = self.read_config(target)?;
+        let (laid, values) = self.live_values(target, &base);
         let config = base.with_values(&laid);
         let text = config.to_json();
         if Config::parse(&text).is_err() {
@@ -254,9 +493,9 @@ impl Service {
         let values = u32::try_from(values).unwrap_or(u32::MAX);
         match name {
             None => {
-                write_atomic(&self.locations.config, &text)
+                write_atomic(&self.locations.config_of(&target.id), &text)
                     .map_err(|e| (code::INTERNAL, format!("cannot write the config: {e}")))?;
-                self.clear_files();
+                self.clear_file(&target.id);
                 Ok(SaveResult {
                     target: SaveTarget::Config,
                     name: None,
@@ -276,11 +515,10 @@ impl Service {
         }
     }
 
-    /// The live values of the first engine that is alive, by path, for the paths `config`
-    /// has; and how many there are.
-    fn live_values(&self, config: &Config) -> (Vec<(String, f32)>, usize) {
-        let files = self.alive_files();
-        let Some(file) = files.first() else {
+    /// The live values of the endpoint's engine, by path, for the paths `config` has; and how
+    /// many there are. None when the engine is not running.
+    fn live_values(&self, target: &Target, config: &Config) -> (Vec<(String, f32)>, usize) {
+        let Some(file) = self.alive_file(target) else {
             return (Vec::new(), 0);
         };
         let names = config.live_paths();
@@ -296,59 +534,40 @@ impl Service {
         (values, count)
     }
 
-    /// The endpoint files whose engine is processing audio right now.
-    fn alive_files(&self) -> Vec<SharedFile> {
-        let files: Vec<SharedFile> = self
-            .endpoint_ids()
-            .iter()
-            .filter_map(|id| self.open(id).ok())
-            .collect();
-        let moving = self.beats(files.iter());
-        files
-            .into_iter()
-            .zip(moving)
-            .filter_map(|(file, moving)| moving.then_some(file))
-            .collect()
+    /// The endpoint's shared file when its engine is processing audio right now.
+    fn alive_file(&self, target: &Target) -> Option<SharedFile> {
+        let file = self.open(&target.id).ok()?;
+        let moving = self.beats(std::iter::once(&file));
+        moving[0].then_some(file)
     }
 
-    fn read_config(&self) -> Result<Config, Failure> {
+    /// The config the endpoint's engine reads: its own file if it has one, else `config.json`.
+    fn config_file(&self, target: &Target) -> PathBuf {
+        let own = self.locations.config_of(&target.id);
+        if own.is_file() {
+            own
+        } else {
+            self.locations.config.clone()
+        }
+    }
+
+    fn read_config(&self, target: &Target) -> Result<Config, Failure> {
+        let path = self.config_file(target);
         let no_config = |why: String| (code::NO_CONFIG, why);
-        let text = fs::read_to_string(&self.locations.config).map_err(|e| {
-            no_config(format!(
-                "cannot read {}: {e}",
-                self.locations.config.display()
-            ))
-        })?;
+        let text = fs::read_to_string(&path)
+            .map_err(|e| no_config(format!("cannot read {}: {e}", path.display())))?;
         Config::parse(&text).map_err(|e| no_config(format!("the config is not valid: {e}")))
     }
 
-    /// Paths of the current config, for naming keys; empty when there is no usable config.
-    fn live_names(&self) -> Vec<String> {
-        self.read_config()
+    /// Paths of the endpoint's config, for naming keys; empty when there is no usable config.
+    fn live_names(&self, target: &Target) -> Vec<String> {
+        self.read_config(target)
             .map(|config| config.live_paths())
             .unwrap_or_default()
     }
 
-    /// The endpoints that have a file in the run folder, and `default` always.
-    fn endpoint_ids(&self) -> Vec<String> {
-        let mut ids = vec![DEFAULT_ENDPOINT.to_string()];
-        if let Ok(entries) = fs::read_dir(&self.locations.run_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().is_some_and(|e| e == "bin")
-                    && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    && !ids.iter().any(|id| id == stem)
-                {
-                    ids.push(stem.to_string());
-                }
-            }
-        }
-        ids.sort();
-        ids
-    }
-
-    fn open(&self, id: &str) -> Result<SharedFile, IpcError> {
-        SharedFile::open_existing(&self.locations.run_dir.join(format!("{id}.bin")))
+    fn open(&self, endpoint: &str) -> Result<SharedFile, IpcError> {
+        SharedFile::open_existing(&self.locations.live_of(endpoint))
     }
 
     /// For each file: did its heartbeat move while we looked (and is the engine not stopped)?
@@ -380,7 +599,7 @@ fn parse_params<T: DeserializeOwned>(params: &serde_json::Value) -> Result<T, Fa
     serde_json::from_value(params.clone()).map_err(|e| (code::BAD_PARAMS, e.to_string()))
 }
 
-fn describe(id: &str, file: &SharedFile, moving: bool, names: &[String]) -> EndpointStatus {
+fn describe(target: &Target, file: &SharedFile, moving: bool, names: &[String]) -> EndpointStatus {
     let block = file.block();
     let status = &block.status;
     let engine = match (status.mode.load(Acquire), moving) {
@@ -412,7 +631,8 @@ fn describe(id: &str, file: &SharedFile, moving: bool, names: &[String]) -> Endp
         live.push(LiveValue { key, path, value });
     });
     EndpointStatus {
-        id: id.to_string(),
+        id: target.id.clone(),
+        name: target.name.clone(),
         engine,
         sample_rate: status.sample_rate.load(Acquire),
         channels,
@@ -428,12 +648,13 @@ fn describe(id: &str, file: &SharedFile, moving: bool, names: &[String]) -> Endp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::devices::{Device, FixedDevices};
     use serde_json::{Value, json};
     use sfx_ipc::SharedFile;
     use sfx_ipc::layout::{LIVE_ENTRIES, MODE_ACTIVE, MODE_STOPPED, key_hash};
     use sfx_ipc::protocol::{
-        ClearResult, EngineState, ParamsResult, PresetApplied, PresetsResult, SaveResult,
-        SaveTarget, SetResult, StatusResult, code,
+        ClearResult, DeviceEntry, DeviceResetResult, DevicesResult, EngineState, ParamsResult,
+        PresetApplied, PresetsResult, SaveResult, SaveTarget, SetResult, StatusResult, code,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -494,11 +715,38 @@ mod tests {
         }
 
         fn call(&self, method: &str, params: Value) -> Response {
-            self.service.handle(&Request {
-                id: 9,
-                method: method.into(),
-                params,
-            })
+            self.call_for(None, method, params)
+        }
+
+        fn call_for(&self, endpoint: Option<&str>, method: &str, params: Value) -> Response {
+            self.service
+                .handle(&Request::new(9, method, params).for_endpoint(endpoint))
+        }
+
+        /// Makes the service know these devices (and which one Windows plays on).
+        fn with_devices(mut self, names: &[(&str, &str)], default: Option<&str>) -> Self {
+            let devices = FixedDevices {
+                devices: names
+                    .iter()
+                    .map(|(id, name)| Device {
+                        id: (*id).into(),
+                        name: (*name).into(),
+                    })
+                    .collect(),
+                default: default.map(str::to_string),
+            };
+            self.service = Service::new(self.locations.clone())
+                .with_probe(Duration::from_millis(15))
+                .with_devices(Arc::new(devices));
+            self
+        }
+
+        fn endpoint_file_of(&self, id: &str) -> PathBuf {
+            self.locations.config_of(id)
+        }
+
+        fn live_file_of(&self, id: &str) -> PathBuf {
+            self.locations.live_of(id)
         }
 
         fn result<T: serde::de::DeserializeOwned>(&self, method: &str, params: Value) -> T {
@@ -1053,5 +1301,403 @@ mod tests {
             fixture.error_code("clear", Value::Null),
             code::ENGINE_NOT_RUNNING
         );
+    }
+
+    // --- a target per endpoint (M4 step 4, D-60) ---
+
+    const HYPERX: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+    const MONITOR: &str = "35393ece-fd95-4e26-a094-a91b634e9e10";
+    const ABSENT: &str = "11111111-2222-3333-4444-555555555555";
+    const TWO: [(&str, &str); 2] = [(HYPERX, "HyperX Cloud 2"), (MONITOR, "VG248")];
+
+    impl Fixture {
+        fn result_for<T: serde::de::DeserializeOwned>(
+            &self,
+            endpoint: &str,
+            method: &str,
+            params: Value,
+        ) -> T {
+            let response = self.call_for(Some(endpoint), method, params);
+            assert!(response.ok, "{response:?}");
+            serde_json::from_value(response.result.unwrap()).unwrap()
+        }
+
+        fn error_code_for(&self, endpoint: Option<&str>, method: &str, params: Value) -> String {
+            let response = self.call_for(endpoint, method, params);
+            assert!(!response.ok, "{response:?}");
+            response.error.unwrap().code
+        }
+
+        fn text_of(&self, id: &str) -> String {
+            fs::read_to_string(self.endpoint_file_of(id)).unwrap()
+        }
+    }
+
+    #[test]
+    fn an_endpoint_that_is_not_managed_or_not_a_guid_is_refused() {
+        let fixture = Fixture::new("t-unknown")
+            .with_config(CONFIG)
+            .with_devices(&TWO[..1], None);
+        for bad in [MONITOR, ABSENT, "junk", "../../evil"] {
+            assert_eq!(
+                fixture.error_code_for(Some(bad), "params", Value::Null),
+                code::UNKNOWN_ENDPOINT,
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_word_default_names_the_shared_files_even_when_endpoints_are_managed() {
+        let fixture = Fixture::new("t-word-default")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, Some(HYPERX));
+        let _: PresetApplied =
+            fixture.result_for("default", "preset_apply", json!({"name": "Loud"}));
+        assert_eq!(fixture.config_text(), LOUD);
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+    }
+
+    #[test]
+    fn without_a_name_the_windows_default_device_is_the_target() {
+        let fixture = Fixture::new("t-default")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, Some(MONITOR));
+        let applied: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+        assert_eq!(applied.name, "Loud");
+        assert_eq!(fixture.text_of(MONITOR), LOUD);
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+        assert_eq!(
+            fixture.config_text(),
+            CONFIG,
+            "the shared default is untouched"
+        );
+    }
+
+    #[test]
+    fn when_the_default_device_is_not_managed_the_only_managed_one_is_the_target() {
+        let fixture = Fixture::new("t-only")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO[..1], Some(ABSENT));
+        let _: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+        assert_eq!(fixture.text_of(HYPERX), LOUD);
+    }
+
+    #[test]
+    fn several_managed_endpoints_and_no_default_among_them_need_a_name() {
+        let fixture = Fixture::new("t-ambiguous")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, Some(ABSENT));
+        assert_eq!(
+            fixture.error_code("preset_apply", json!({"name": "Loud"})),
+            code::NO_ENDPOINT
+        );
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+        assert!(!fixture.endpoint_file_of(MONITOR).exists());
+
+        let _: PresetApplied = fixture.result_for(HYPERX, "preset_apply", json!({"name": "Loud"}));
+        assert_eq!(fixture.text_of(HYPERX), LOUD);
+    }
+
+    #[test]
+    fn an_endpoint_may_be_named_with_braces_and_capitals() {
+        let fixture = Fixture::new("t-braces")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        let named = format!("{{{}}}", HYPERX.to_ascii_uppercase());
+        let _: PresetApplied = fixture.result_for(&named, "preset_apply", json!({"name": "Loud"}));
+        assert_eq!(fixture.text_of(HYPERX), LOUD);
+    }
+
+    #[test]
+    fn each_endpoint_has_its_own_current_preset() {
+        let fixture = Fixture::new("t-current")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        let _: PresetApplied = fixture.result_for(HYPERX, "preset_apply", json!({"name": "Loud"}));
+        let hyperx: PresetsResult = fixture.result_for(HYPERX, "presets", Value::Null);
+        let monitor: PresetsResult = fixture.result_for(MONITOR, "presets", Value::Null);
+        assert!(hyperx.presets[0].current);
+        assert!(!monitor.presets[0].current);
+    }
+
+    #[test]
+    fn params_follow_the_endpoints_own_file_and_the_default_otherwise() {
+        let fixture = Fixture::new("t-params")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        fs::write(
+            fixture.endpoint_file_of(HYPERX),
+            r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "mine", "gain_db": 0 } ] }"#,
+        )
+        .unwrap();
+        let own: ParamsResult = fixture.result_for(HYPERX, "params", Value::Null);
+        let shared: ParamsResult = fixture.result_for(MONITOR, "params", Value::Null);
+        assert_eq!(own.params, ["mine.gain_db"]);
+        assert_eq!(shared.params, ["bal.balance", "pre.gain_db"]);
+    }
+
+    #[test]
+    fn set_reaches_only_the_engine_of_the_target() {
+        let fixture = Fixture::new("t-set")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        let _hyperx = FakeEngine::start(&fixture.live_file_of(HYPERX));
+        let _monitor = FakeEngine::start(&fixture.live_file_of(MONITOR));
+        let _: SetResult =
+            fixture.result_for(HYPERX, "set", json!({"path": "pre.gain_db", "value": -4.0}));
+        let key = key_hash("pre.gain_db");
+        let hyperx = SharedFile::open_existing(&fixture.live_file_of(HYPERX)).unwrap();
+        let monitor = SharedFile::open_existing(&fixture.live_file_of(MONITOR)).unwrap();
+        assert_eq!(hyperx.block().live.get(key), Some(-4.0));
+        assert_eq!(monitor.block().live.get(key), None);
+    }
+
+    #[test]
+    fn set_on_an_endpoint_without_a_running_engine_is_refused_even_if_another_runs() {
+        let fixture = Fixture::new("t-set-idle")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        let _monitor = FakeEngine::start(&fixture.live_file_of(MONITOR));
+        assert_eq!(
+            fixture.error_code_for(
+                Some(HYPERX),
+                "set",
+                json!({"path": "pre.gain_db", "value": 1.0})
+            ),
+            code::ENGINE_NOT_RUNNING
+        );
+    }
+
+    #[test]
+    fn status_lists_every_managed_endpoint_with_its_name_and_marks_the_idle_ones() {
+        let fixture = Fixture::new("t-status")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        let _hyperx = FakeEngine::start(&fixture.live_file_of(HYPERX));
+        let status: StatusResult = fixture.result("status", Value::Null);
+        let seen: Vec<_> = status
+            .endpoints
+            .iter()
+            .map(|e| (e.id.as_str(), e.name.as_deref(), e.engine))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                (HYPERX, Some("HyperX Cloud 2"), EngineState::Active),
+                (MONITOR, Some("VG248"), EngineState::NotRunning),
+            ]
+        );
+
+        let one: StatusResult = fixture.result_for(MONITOR, "status", Value::Null);
+        assert_eq!(one.endpoints.len(), 1);
+        assert_eq!(one.endpoints[0].id, MONITOR);
+    }
+
+    #[test]
+    fn devices_say_which_is_the_default_which_has_a_file_and_which_preset_it_holds() {
+        let fixture = Fixture::new("t-devices")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, Some(MONITOR));
+        let _: PresetApplied = fixture.result_for(HYPERX, "preset_apply", json!({"name": "Loud"}));
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert_eq!(
+            list.devices,
+            [
+                DeviceEntry {
+                    id: HYPERX.into(),
+                    name: "HyperX Cloud 2".into(),
+                    is_default: false,
+                    own_config: true,
+                    preset: Some("Loud".into()),
+                },
+                DeviceEntry {
+                    id: MONITOR.into(),
+                    name: "VG248".into(),
+                    is_default: true,
+                    own_config: false,
+                    preset: None,
+                },
+            ]
+        );
+
+        // A hand edit of the file means the preset no longer describes it.
+        fs::write(fixture.endpoint_file_of(HYPERX), CONFIG).unwrap();
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert_eq!(list.devices[0].preset, None);
+        assert!(list.devices[0].own_config);
+    }
+
+    #[test]
+    fn with_no_managed_endpoint_there_are_no_devices_and_commands_use_the_shared_files() {
+        let fixture = Fixture::new("t-none")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD);
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert!(list.devices.is_empty());
+        let _: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+        assert_eq!(fixture.config_text(), LOUD);
+    }
+
+    #[test]
+    fn device_reset_gives_the_endpoint_back_to_the_default_file() {
+        let fixture = Fixture::new("t-reset")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        let _: PresetApplied = fixture.result_for(HYPERX, "preset_apply", json!({"name": "Loud"}));
+        let reset: DeviceResetResult = fixture.result_for(HYPERX, "device_reset", Value::Null);
+        assert_eq!(
+            reset,
+            DeviceResetResult {
+                id: HYPERX.into(),
+                removed: true
+            }
+        );
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+        assert_eq!(fixture.config_text(), CONFIG);
+
+        let again: DeviceResetResult = fixture.result_for(HYPERX, "device_reset", Value::Null);
+        assert!(!again.removed, "nothing left to remove");
+        let presets: PresetsResult = fixture.result_for(HYPERX, "presets", Value::Null);
+        assert!(
+            !presets.presets[0].current,
+            "the remembered preset is forgotten"
+        );
+    }
+
+    #[test]
+    fn the_shared_default_cannot_be_reset() {
+        let fixture = Fixture::new("t-reset-default").with_config(CONFIG);
+        assert_eq!(
+            fixture.error_code("device_reset", Value::Null),
+            code::BAD_PARAMS
+        );
+        assert_eq!(fixture.config_text(), CONFIG);
+    }
+
+    #[test]
+    fn save_writes_the_live_values_into_the_endpoints_own_file() {
+        let fixture = Fixture::new("t-save")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        let _engine = FakeEngine::start(&fixture.live_file_of(HYPERX));
+        let _: SetResult =
+            fixture.result_for(HYPERX, "set", json!({"path": "pre.gain_db", "value": -9.0}));
+        let saved: SaveResult = fixture.result_for(HYPERX, "save", json!({}));
+        assert_eq!(saved.target, SaveTarget::Config);
+        assert_eq!(saved.values, 1);
+        assert!(
+            fixture.text_of(HYPERX).contains("-9"),
+            "{}",
+            fixture.text_of(HYPERX)
+        );
+        assert_eq!(
+            fixture.config_text(),
+            CONFIG,
+            "the shared default is untouched"
+        );
+        assert!(!fixture.endpoint_file_of(MONITOR).exists());
+    }
+
+    // --- rules (D-60) ---
+
+    fn with_rules(fixture: &Fixture, rules: &[(&str, &str)]) {
+        let state = TrayState {
+            rules: rules
+                .iter()
+                .map(|(device, preset)| crate::state::Rule {
+                    device: (*device).into(),
+                    preset: (*preset).into(),
+                    name: None,
+                })
+                .collect(),
+            ..TrayState::default()
+        };
+        state.save(&fixture.locations.tray).unwrap();
+    }
+
+    #[test]
+    fn a_rule_gives_a_new_endpoint_its_preset() {
+        let fixture = Fixture::new("r-new")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        with_rules(
+            &fixture,
+            &[(&format!("{{{}}}", HYPERX.to_uppercase()), "Loud")],
+        );
+        let lines = fixture.service.apply_rules();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("applied"), "{lines:?}");
+        assert_eq!(fixture.text_of(HYPERX), LOUD);
+        assert!(!fixture.endpoint_file_of(MONITOR).exists());
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert_eq!(list.devices[0].preset.as_deref(), Some("Loud"));
+    }
+
+    #[test]
+    fn a_rule_leaves_an_endpoint_that_has_a_file_alone() {
+        let fixture = Fixture::new("r-file")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        fs::write(fixture.endpoint_file_of(HYPERX), CONFIG).unwrap();
+        with_rules(&fixture, &[(HYPERX, "Loud")]);
+        let lines = fixture.service.apply_rules();
+        assert!(lines[0].contains("left alone"), "{lines:?}");
+        assert_eq!(fixture.text_of(HYPERX), CONFIG);
+    }
+
+    #[test]
+    fn the_first_rule_for_an_endpoint_wins() {
+        let fixture = Fixture::new("r-first")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_preset("Quiet", CONFIG)
+            .with_devices(&TWO, None);
+        with_rules(&fixture, &[(HYPERX, "Loud"), (HYPERX, "Quiet")]);
+        let lines = fixture.service.apply_rules();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(fixture.text_of(HYPERX), LOUD);
+    }
+
+    #[test]
+    fn a_rule_that_cannot_be_applied_says_why_and_changes_nothing() {
+        let fixture = Fixture::new("r-bad")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO[..1], None);
+        with_rules(
+            &fixture,
+            &[
+                (ABSENT, "Loud"),
+                ("not a guid", "Loud"),
+                (HYPERX, "Gone"),
+                (MONITOR, "Loud"),
+            ],
+        );
+        let lines = fixture.service.apply_rules();
+        assert_eq!(lines.len(), 4);
+        assert!(lines[0].contains("not managed"), "{lines:?}");
+        assert!(lines[1].contains("not an endpoint GUID"), "{lines:?}");
+        assert!(lines[2].contains("preset_not_found"), "{lines:?}");
+        assert!(lines[3].contains("not managed"), "{lines:?}");
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+    }
+
+    #[test]
+    fn without_rules_nothing_happens() {
+        let fixture = Fixture::new("r-none")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        assert!(fixture.service.apply_rules().is_empty());
     }
 }

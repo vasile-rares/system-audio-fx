@@ -17,9 +17,9 @@ pub fn config_path() -> PathBuf {
         .unwrap_or_else(|| root().join("config").join("config.json"))
 }
 
-/// The memory-mapped file shared with the tray: `%ProgramData%\system-audio-fx\run\default.bin`
-/// (D-46). The name is the endpoint's; until the APO learns its endpoint ID (M4 step 4) every
-/// instance uses `default`.
+/// The memory-mapped file shared with the tray when the endpoint is unknown:
+/// `%ProgramData%\system-audio-fx\run\default.bin` (D-46). An APO that learned its endpoint ID
+/// uses `run\<endpoint-id>.bin` instead (`EndpointFiles`).
 pub fn live_path() -> PathBuf {
     live_path_for(CONFIG_OVERRIDE.get().map(PathBuf::as_path))
 }
@@ -35,6 +35,42 @@ fn live_path_for(config_override: Option<&Path>) -> PathBuf {
 /// `%ProgramData%\system-audio-fx\logs\apo.log`.
 pub fn log_path() -> PathBuf {
     root().join("logs").join("apo.log")
+}
+
+/// The files of one APO instance. The endpoint ID arrives in `Initialize`, after the object
+/// exists, so the engine asks this object for the paths when the stream starts (D-49, D-60).
+#[derive(Debug, Default)]
+pub struct EndpointFiles {
+    endpoint: OnceLock<String>,
+}
+
+impl EndpointFiles {
+    /// Remembers the endpoint ID (from `endpoint::endpoint_id`). Only the first call counts.
+    pub fn set_endpoint(&self, id: String) {
+        let _ = self.endpoint.set(id);
+    }
+
+    pub fn endpoint(&self) -> Option<&str> {
+        self.endpoint.get().map(String::as_str)
+    }
+
+    /// The config files, the first that exists wins: `config\<endpoint-id>.json`, then
+    /// `config.json`. A test that redirected the config file never touches `ProgramData`, so it
+    /// gets only that file.
+    pub fn config_paths(&self) -> Vec<PathBuf> {
+        match (CONFIG_OVERRIDE.get(), self.endpoint()) {
+            (None, Some(id)) => vec![sfx_ipc::paths::endpoint_config_path(id), config_path()],
+            _ => vec![config_path()],
+        }
+    }
+
+    /// `run\<endpoint-id>.bin`, or `run\default.bin` when the endpoint is not known.
+    pub fn live_path(&self) -> PathBuf {
+        match (CONFIG_OVERRIDE.get(), self.endpoint()) {
+            (None, Some(id)) => sfx_ipc::paths::live_path(id),
+            _ => live_path(),
+        }
+    }
 }
 
 /// Makes every APO created from now on read `path` instead of the real config file. For tests
@@ -60,6 +96,52 @@ mod tests {
             live_path().ends_with(r"system-audio-fx\run\default.bin"),
             "{:?}",
             live_path()
+        );
+    }
+
+    #[test]
+    fn the_class_id_is_the_one_the_tray_looks_for() {
+        // `GUID`'s Debug form is the uppercase GUID without braces.
+        assert_eq!(
+            format!("{:?}", crate::com::CLSID_SFX_APO).to_ascii_lowercase(),
+            sfx_ipc::paths::APO_CLSID
+        );
+    }
+
+    #[test]
+    fn without_an_endpoint_the_default_files_are_used() {
+        let files = EndpointFiles::default();
+        assert_eq!(files.endpoint(), None);
+        assert_eq!(files.config_paths(), vec![config_path()]);
+        assert_eq!(files.live_path(), live_path());
+    }
+
+    #[test]
+    fn an_endpoint_has_its_own_files_and_the_default_as_fallback() {
+        let files = EndpointFiles::default();
+        files.set_endpoint("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7".into());
+        let configs = files.config_paths();
+        assert_eq!(configs.len(), 2);
+        assert!(
+            configs[0].ends_with(r"config\c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7.json"),
+            "{configs:?}"
+        );
+        assert_eq!(configs[1], config_path());
+        assert!(
+            files
+                .live_path()
+                .ends_with(r"run\c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7.bin")
+        );
+    }
+
+    #[test]
+    fn only_the_first_endpoint_counts() {
+        let files = EndpointFiles::default();
+        files.set_endpoint("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7".into());
+        files.set_endpoint("35393ece-fd95-4e26-a094-a91b634e9e10".into());
+        assert_eq!(
+            files.endpoint(),
+            Some("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7")
         );
     }
 

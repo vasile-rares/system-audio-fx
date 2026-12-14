@@ -330,6 +330,32 @@ Without it, Rust may reorder fields.
   starts Explorer. The logic then has no process to start and tests stay simple, as with a
   C# method that returns a command object for the caller to run.
 
+## Devices and a late-known value: `dyn Trait`, `OnceLock`, RAII guards (M4 step 4)
+
+- **`Arc<dyn DeviceSource>`** is an interface injected into a class. `Service` asks it which
+  endpoints exist and which is the default, and never knows if the answer comes from the registry
+  (`SystemDevices`), from a list written in a test (`FixedDevices`) or from nothing (`NoDevices`).
+  The trait needs `Send + Sync` because the service runs on several threads; `Arc` is the shared
+  owner, `shared_ptr<IDeviceSource>` in C++ or the interface reference in C#. Tests get a
+  fake with no mocking library.
+- **`OnceLock<String>`** is a cell that can be written once, from any thread, and read many times
+  with no lock. The APO needs its endpoint ID only after the object exists (`Initialize` comes
+  after the constructor), so `Apo` and its `EngineEffect` share an `Arc<EndpointFiles>` and
+  `Initialize` fills it. In C++ that is a `std::call_once` flag plus a value; in C#
+  a `Lazy<T>` you set from outside does not exist, so you would write a volatile field.
+- **`let ... else`** (in `ConfigReloader::load_initial`) is "unpack or leave": if the pattern does not
+  match, the `else` block must `return`. It replaces a nested `if let` and keeps the happy path
+  flat. **`find_map`** is `FirstOrDefault` and a conversion in one go: the first candidate file
+  that exists, already turned into the value we want.
+- **RAII guards for foreign handles:** `Key` closes the registry handle in `Drop`, `ComScope`
+  calls `CoUninitialize` only if its `CoInitializeEx` succeeded. Same idea as `using` /
+  `IDisposable`, but the compiler inserts the call at every exit, including `?` and panics.
+- **Returning early with `?` on `Option`:** `Key::open(..)?` inside a closure that returns
+  `Option` leaves the closure with `None`. It is how `scan` skips an endpoint that has no
+  `DeviceState` or no `FxProperties` without any `if`.
+- **`as_chunks::<2>()`** gives the pairs of a byte slice as `&[[u8; 2]]` (and the leftover), the
+  checked way to read UTF-16 from registry bytes; clippy asks for it over `chunks_exact(2)`.
+
 ## Numeric casts with `as` (M1)
 
 `as` between numeric types never panics. Float to integer **saturates**: `-5.0 as u32` is

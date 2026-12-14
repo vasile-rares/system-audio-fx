@@ -282,3 +282,49 @@ fn presets_can_be_listed_applied_and_saved_through_the_pipe() {
     assert!(client.save(None, false).is_ok());
     server.stop();
 }
+
+const HYPERX: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+const MONITOR: &str = "35393ece-fd95-4e26-a094-a91b634e9e10";
+
+#[test]
+fn a_client_can_list_the_devices_and_name_one_over_the_pipe() {
+    use sfx_tray::devices::{Device, FixedDevices};
+
+    let setup = Setup::new("devices");
+    let devices = FixedDevices {
+        devices: vec![
+            Device {
+                id: HYPERX.into(),
+                name: "HyperX Cloud 2".into(),
+            },
+            Device {
+                id: MONITOR.into(),
+                name: "VG248".into(),
+            },
+        ],
+        default: Some(MONITOR.into()),
+    };
+    let server =
+        ServerHandle::spawn(&setup.pipe, setup.service().with_devices(Arc::new(devices))).unwrap();
+
+    let list = setup.client().devices().unwrap().devices;
+    assert_eq!(list.len(), 2);
+    assert!(list[1].is_default && !list[0].is_default);
+
+    let status = setup.client().status().unwrap();
+    assert_eq!(status.endpoints.len(), 2, "no name: every managed endpoint");
+
+    let mut named = setup.client().with_endpoint(Some(HYPERX));
+    assert_eq!(named.status().unwrap().endpoints[0].id, HYPERX);
+    assert!(!named.device_reset().unwrap().removed);
+
+    let mut wrong = setup
+        .client()
+        .with_endpoint(Some("11111111-2222-3333-4444-555555555555"));
+    let error = wrong.status().unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Remote { code: c, .. } if c == code::UNKNOWN_ENDPOINT),
+        "{error}"
+    );
+    server.stop();
+}

@@ -4,6 +4,7 @@
 //! - `engine`: the config file, the thread that watches it and the `Runner` (D-35, D-38).
 //! - `com`: the COM interfaces Windows calls; the only place with real `unsafe`.
 //! - `dll`: the exported entry points (`DllGetClassObject`, `DllCanUnloadNow`).
+//! - `endpoint`: spike of M4 step 4: logs what `Initialize` receives, to find the endpoint ID.
 //! - `live`: the shared-memory file with the tray: status out, live values in (D-46, D-47).
 //! - `fpu`: flush-to-zero for denormals around each block (a tiny `unsafe` function).
 //! - `timing`: how long the blocks take, summarised in the log.
@@ -18,6 +19,7 @@
 mod aggregate;
 pub mod com;
 pub mod dll;
+pub mod endpoint;
 pub mod engine;
 mod fpu;
 mod live;

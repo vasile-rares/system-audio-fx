@@ -9,7 +9,9 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sfx_ipc::client::PipeClient;
 use sfx_ipc::paths::PIPE_NAME;
-use sfx_ipc::protocol::{EndpointStatus, EngineState, PresetsResult, SaveTarget, StatusResult};
+use sfx_ipc::protocol::{
+    DevicesResult, EndpointStatus, EngineState, PresetsResult, SaveTarget, StatusResult,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,6 +23,10 @@ pub struct Cli {
     /// The pipe the tray listens on.
     #[arg(long, default_value = PIPE_NAME)]
     pub pipe: String,
+    /// The endpoint a command is for: its GUID from `device list`. Without it the Windows
+    /// default playback device is used if it is managed, else the only managed one.
+    #[arg(long, global = true)]
+    pub device: Option<String>,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -46,6 +52,9 @@ pub enum Command {
     /// Presets: files in `%ProgramData%\system-audio-fx\presets`.
     #[command(subcommand)]
     Preset(PresetCommand),
+    /// The endpoints the tray manages (the ones that have our APO registered).
+    #[command(subcommand)]
+    Device(DeviceCommand),
     /// Saves the sound as it is now. Without a name: into the config file (the live values
     /// become part of it). With a name: as a new preset, leaving the config and the live
     /// values as they are.
@@ -65,8 +74,16 @@ pub enum PresetCommand {
     Apply { name: String },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Lists the endpoints: `*` is the Windows default, then each one's config and preset.
+    List,
+    /// Removes the endpoint's own config file, so it follows `config.json` again.
+    Reset,
+}
+
 pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
-    let mut client = PipeClient::connect(&cli.pipe)?;
+    let mut client = PipeClient::connect(&cli.pipe)?.with_endpoint(cli.device.as_deref());
     match cli.command {
         Command::Status { json } => {
             let status = client.status()?;
@@ -99,6 +116,17 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         Command::Preset(PresetCommand::Apply { name }) => {
             let applied = client.preset_apply(&name).context("apply was refused")?;
             writeln!(out, "preset {} applied", applied.name)?;
+        }
+        Command::Device(DeviceCommand::List) => {
+            write!(out, "{}", render_devices(&client.devices()?))?;
+        }
+        Command::Device(DeviceCommand::Reset) => {
+            let reset = client.device_reset().context("reset was refused")?;
+            if reset.removed {
+                writeln!(out, "{} now follows config.json", reset.id)?;
+            } else {
+                writeln!(out, "{} had no config file of its own", reset.id)?;
+            }
         }
         Command::Save { name, force } => {
             let saved = client
@@ -149,6 +177,23 @@ fn render_presets(list: &PresetsResult) -> String {
     text
 }
 
+fn render_devices(list: &DevicesResult) -> String {
+    if list.devices.is_empty() {
+        return "no managed endpoints (is the APO registered?)\n".to_string();
+    }
+    let mut text = String::new();
+    for device in &list.devices {
+        let mark = if device.is_default { '*' } else { ' ' };
+        let config = match (device.own_config, &device.preset) {
+            (true, Some(preset)) => format!("own config, preset {preset}"),
+            (true, None) => "own config".to_string(),
+            (false, _) => "follows config.json".to_string(),
+        };
+        let _ = writeln!(text, "{mark} {}  {}  [{config}]", device.id, device.name);
+    }
+    text
+}
+
 fn render_status(status: &StatusResult) -> String {
     let mut text = String::new();
     for endpoint in &status.endpoints {
@@ -158,7 +203,10 @@ fn render_status(status: &StatusResult) -> String {
 }
 
 fn render_endpoint(text: &mut String, endpoint: &EndpointStatus) {
-    let id = &endpoint.id;
+    let id = &match &endpoint.name {
+        Some(name) => format!("{} ({name})", endpoint.id),
+        None => endpoint.id.clone(),
+    };
     let state = match endpoint.engine {
         EngineState::NotRunning => {
             let _ = writeln!(text, "{id}: not running");
@@ -214,6 +262,7 @@ mod tests {
     fn running() -> EndpointStatus {
         EndpointStatus {
             id: "default".into(),
+            name: None,
             engine: EngineState::Active,
             sample_rate: 48_000,
             channels: 2,
@@ -319,6 +368,81 @@ mod tests {
         assert!(matches!(
             cli.command,
             Command::Save { name: Some(ref n), force: true } if n == "Mine"
+        ));
+    }
+
+    #[test]
+    fn a_named_endpoint_shows_its_name_next_to_its_id() {
+        let mut endpoint = running();
+        endpoint.id = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7".into();
+        endpoint.name = Some("HyperX Cloud 2".into());
+        let text = render_status(&StatusResult {
+            endpoints: vec![
+                endpoint,
+                EndpointStatus {
+                    name: Some("VG248".into()),
+                    ..EndpointStatus::not_running("35393ece-fd95-4e26-a094-a91b634e9e10")
+                },
+            ],
+        });
+        assert!(
+            text.contains("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7 (HyperX Cloud 2): active"),
+            "{text}"
+        );
+        assert!(
+            text.contains("35393ece-fd95-4e26-a094-a91b634e9e10 (VG248): not running"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn devices_are_listed_with_the_default_marked_and_what_their_config_is() {
+        use sfx_ipc::protocol::{DeviceEntry, DevicesResult};
+        let text = render_devices(&DevicesResult {
+            devices: vec![
+                DeviceEntry {
+                    id: "aaaa".into(),
+                    name: "HyperX".into(),
+                    is_default: true,
+                    own_config: true,
+                    preset: Some("Loud".into()),
+                },
+                DeviceEntry {
+                    id: "bbbb".into(),
+                    name: "VG248".into(),
+                    is_default: false,
+                    own_config: false,
+                    preset: None,
+                },
+                DeviceEntry {
+                    id: "cccc".into(),
+                    name: "Speakers".into(),
+                    is_default: false,
+                    own_config: true,
+                    preset: None,
+                },
+            ],
+        });
+        assert_eq!(
+            text,
+            "* aaaa  HyperX  [own config, preset Loud]\n  bbbb  VG248  [follows config.json]\n  cccc  Speakers  [own config]\n"
+        );
+        assert!(render_devices(&DevicesResult { devices: vec![] }).starts_with("no managed"));
+    }
+
+    #[test]
+    fn the_device_option_comes_before_or_after_the_command() {
+        use clap::Parser;
+        let before = Cli::try_parse_from(["sfx-ctl", "--device", "abc", "status"]).unwrap();
+        let after = Cli::try_parse_from(["sfx-ctl", "status", "--device", "abc"]).unwrap();
+        assert_eq!(before.device.as_deref(), Some("abc"));
+        assert_eq!(after.device.as_deref(), Some("abc"));
+        let none = Cli::try_parse_from(["sfx-ctl", "status"]).unwrap();
+        assert_eq!(none.device, None);
+        let reset = Cli::try_parse_from(["sfx-ctl", "device", "reset", "--device", "abc"]).unwrap();
+        assert!(matches!(
+            reset.command,
+            Command::Device(DeviceCommand::Reset)
         ));
     }
 

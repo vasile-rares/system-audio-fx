@@ -14,9 +14,9 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::protocol::{
-    ClearResult, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION, ParamsResult, PresetApplied,
-    PresetParams, PresetsResult, Request, Response, SaveParams, SaveResult, SetParams, SetResult,
-    StatusResult, method,
+    ClearResult, DeviceResetResult, DevicesResult, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION,
+    ParamsResult, PresetApplied, PresetParams, PresetsResult, Request, Response, SaveParams,
+    SaveResult, SetParams, SetResult, StatusResult, method,
 };
 
 /// Windows says this when every instance of the pipe is serving someone; the server makes a new
@@ -43,6 +43,8 @@ pub struct PipeClient {
     reader: BufReader<File>,
     next_id: u64,
     server_version: u32,
+    /// The endpoint every request names; none lets the tray choose (D-60).
+    endpoint: Option<String>,
 }
 
 impl PipeClient {
@@ -53,6 +55,7 @@ impl PipeClient {
             reader: BufReader::new(file),
             next_id: 1,
             server_version: 0,
+            endpoint: None,
         };
         let line = client
             .read_line()?
@@ -79,6 +82,14 @@ impl PipeClient {
         self.server_version
     }
 
+    /// Makes every later request name this endpoint (a GUID); `None` leaves the choice to the
+    /// tray.
+    #[must_use]
+    pub fn with_endpoint(mut self, endpoint: Option<&str>) -> Self {
+        self.endpoint = endpoint.map(str::to_string);
+        self
+    }
+
     /// Sends one request and waits for its answer. Lines that are not an answer to it (server
     /// events) are skipped.
     pub fn call<R: DeserializeOwned>(
@@ -88,12 +99,12 @@ impl PipeClient {
     ) -> Result<R, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
-        let request = Request {
+        let request = Request::new(
             id,
-            method: method.into(),
-            params: serde_json::to_value(params)
-                .map_err(|e| ClientError::Protocol(e.to_string()))?,
-        };
+            method,
+            serde_json::to_value(params).map_err(|e| ClientError::Protocol(e.to_string()))?,
+        )
+        .for_endpoint(self.endpoint.as_deref());
         let mut line =
             serde_json::to_string(&request).map_err(|e| ClientError::Protocol(e.to_string()))?;
         line.push('\n');
@@ -148,6 +159,16 @@ impl PipeClient {
 
     pub fn preset_apply(&mut self, name: &str) -> Result<PresetApplied, ClientError> {
         self.call(method::PRESET_APPLY, &PresetParams { name: name.into() })
+    }
+
+    /// The endpoints the tray manages.
+    pub fn devices(&mut self) -> Result<DevicesResult, ClientError> {
+        self.call(method::DEVICES, &Value::Null)
+    }
+
+    /// Deletes the endpoint's own config file, so it follows `config.json` again.
+    pub fn device_reset(&mut self) -> Result<DeviceResetResult, ClientError> {
+        self.call(method::DEVICE_RESET, &Value::Null)
     }
 
     /// Without a name the config file is written; with one, a new preset.

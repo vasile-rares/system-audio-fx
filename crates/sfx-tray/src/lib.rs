@@ -5,6 +5,7 @@
 
 pub mod app;
 pub mod autostart;
+pub mod devices;
 pub mod files;
 pub mod gui;
 pub mod instance;
