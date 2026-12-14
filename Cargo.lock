@@ -585,6 +585,7 @@ dependencies = [
  "serde_json",
  "sfx-engine",
  "sfx-ipc",
+ "thiserror",
  "tokio",
  "windows",
 ]

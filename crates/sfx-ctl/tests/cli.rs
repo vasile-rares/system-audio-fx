@@ -14,7 +14,10 @@ use sfx_ipc::SharedFile;
 use sfx_ipc::layout::{MODE_ACTIVE, key_hash};
 use sfx_ipc::protocol::StatusResult;
 use sfx_tray::server::ServerHandle;
-use sfx_tray::service::Service;
+use sfx_tray::service::{Locations, Service};
+
+const CONFIG: &str =
+    r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "pre", "gain_db": -3 } ] }"#;
 
 struct Setup {
     dir: PathBuf,
@@ -27,11 +30,9 @@ impl Setup {
             .join("sfx-ctl-tests")
             .join(format!("{}-{name}", std::process::id()));
         fs::create_dir_all(dir.join("run")).unwrap();
-        fs::write(
-            dir.join("config.json"),
-            r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "pre", "gain_db": -3 } ] }"#,
-        )
-        .unwrap();
+        let locations = Locations::under(&dir);
+        fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
+        fs::write(&locations.config, CONFIG).unwrap();
         Self {
             dir,
             pipe: format!(r"\\.\pipe\sfx-ctl-test-{}-{name}", std::process::id()),
@@ -39,8 +40,8 @@ impl Setup {
     }
 
     fn start(&self) -> ServerHandle {
-        let service = Service::new(self.dir.join("config.json"), self.dir.join("run"))
-            .with_probe(Duration::from_millis(15));
+        let service =
+            Service::new(Locations::under(&self.dir)).with_probe(Duration::from_millis(15));
         ServerHandle::spawn(&self.pipe, service).unwrap()
     }
 
@@ -158,4 +159,48 @@ fn without_a_tray_the_program_says_so_and_fails() {
         "{}",
         stderr(&output)
     );
+}
+
+#[test]
+fn presets_are_listed_applied_and_saved_from_the_command_line() {
+    let setup = Setup::new("presets");
+    let locations = Locations::under(&setup.dir);
+    fs::create_dir_all(&locations.presets_dir).unwrap();
+    let loud = r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "pre", "gain_db": 6 } ] }"#;
+    fs::write(locations.presets_dir.join("Loud.json"), loud).unwrap();
+    fs::write(locations.presets_dir.join("Broken.json"), "{ nope").unwrap();
+    let server = setup.start();
+
+    let list = setup.ctl(&["preset", "list"]);
+    assert!(list.status.success(), "{}", stderr(&list));
+    let text = stdout(&list);
+    assert!(text.contains("  Loud"), "{text}");
+    assert!(text.contains("! Broken"), "{text}");
+
+    let apply = setup.ctl(&["preset", "apply", "Loud"]);
+    assert!(apply.status.success(), "{}", stderr(&apply));
+    assert_eq!(fs::read_to_string(&locations.config).unwrap(), loud);
+    assert!(stdout(&setup.ctl(&["preset", "list"])).contains("* Loud"));
+
+    let save = setup.ctl(&["save", "Mine"]);
+    assert!(save.status.success(), "{}", stderr(&save));
+    assert!(locations.presets_dir.join("Mine.json").exists());
+    let again = setup.ctl(&["save", "Mine"]);
+    assert!(!again.status.success());
+    assert!(
+        stderr(&again).contains("preset_exists"),
+        "{}",
+        stderr(&again)
+    );
+    assert!(setup.ctl(&["save", "Mine", "--force"]).status.success());
+    assert!(setup.ctl(&["save"]).status.success());
+
+    let missing = setup.ctl(&["preset", "apply", "Nothing"]);
+    assert!(!missing.status.success());
+    assert!(
+        stderr(&missing).contains("preset_not_found"),
+        "{}",
+        stderr(&missing)
+    );
+    server.stop();
 }

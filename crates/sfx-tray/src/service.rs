@@ -4,7 +4,7 @@
 //! engine's heartbeat moves), so the server runs it on a blocking-pool thread.
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
 use std::time::Duration;
 
@@ -13,21 +13,58 @@ use sfx_engine::Config;
 use sfx_ipc::layout::{
     LiveCursor, METER_CHANNELS, MODE_ACTIVE, MODE_BYPASS, MODE_FAULTED, MODE_STOPPED, key_hash,
 };
-use sfx_ipc::paths::DEFAULT_ENDPOINT;
+use sfx_ipc::paths::{self, DEFAULT_ENDPOINT};
 use sfx_ipc::protocol::{
-    ClearResult, EndpointStatus, EngineState, LiveValue, Meters, ParamsResult, Request, Response,
-    SetParams, SetResult, StatusResult, code, method,
+    ClearResult, EndpointStatus, EngineState, LiveValue, Meters, ParamsResult, PresetApplied,
+    PresetEntry, PresetParams, PresetsResult, Request, Response, SaveParams, SaveResult,
+    SaveTarget, SetParams, SetResult, StatusResult, code, method,
 };
 use sfx_ipc::{IpcError, SharedFile};
+
+use crate::files::write_atomic;
+use crate::presets::{PresetError, PresetStore};
+use crate::state::TrayState;
 
 /// How long to watch a heartbeat before calling it frozen. The engine's control thread ticks
 /// about every 15 ms, so this sees two or three beats from a live one.
 const DEFAULT_PROBE: Duration = Duration::from_millis(40);
 
+/// Where the tray's files are.
+#[derive(Debug, Clone)]
+pub struct Locations {
+    pub config: PathBuf,
+    pub run_dir: PathBuf,
+    pub presets_dir: PathBuf,
+    /// `tray.json`.
+    pub tray: PathBuf,
+}
+
+impl Locations {
+    /// The real folders under `%ProgramData%\system-audio-fx`.
+    pub fn system() -> Self {
+        Self {
+            config: paths::config_path(),
+            run_dir: paths::run_dir(),
+            presets_dir: paths::presets_dir(),
+            tray: paths::tray_path(),
+        }
+    }
+
+    /// The same layout under another root, for tests.
+    pub fn under(root: &Path) -> Self {
+        Self {
+            config: root.join("config").join("config.json"),
+            run_dir: root.join("run"),
+            presets_dir: root.join("presets"),
+            tray: root.join("tray.json"),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Service {
-    config_path: PathBuf,
-    run_dir: PathBuf,
+    locations: Locations,
+    presets: PresetStore,
     probe: Duration,
 }
 
@@ -35,10 +72,10 @@ pub struct Service {
 type Failure = (&'static str, String);
 
 impl Service {
-    pub fn new(config_path: PathBuf, run_dir: PathBuf) -> Self {
+    pub fn new(locations: Locations) -> Self {
         Self {
-            config_path,
-            run_dir,
+            presets: PresetStore::new(locations.presets_dir.clone()),
+            locations,
             probe: DEFAULT_PROBE,
         }
     }
@@ -56,6 +93,13 @@ impl Service {
             method::PARAMS => self.params().map(|r| Response::success(id, &r)),
             method::SET => self.set(&request.params).map(|r| Response::success(id, &r)),
             method::CLEAR => self.clear().map(|r| Response::success(id, &r)),
+            method::PRESETS => self.presets().map(|r| Response::success(id, &r)),
+            method::PRESET_APPLY => self
+                .preset_apply(&request.params)
+                .map(|r| Response::success(id, &r)),
+            method::SAVE => self
+                .save(&request.params)
+                .map(|r| Response::success(id, &r)),
             other => Err((code::UNKNOWN_METHOD, format!("no method named {other:?}"))),
         };
         outcome.unwrap_or_else(|(code, message)| Response::failure(Some(id), code, &message))
@@ -109,16 +153,8 @@ impl Service {
             ));
         }
 
-        let files: Vec<SharedFile> = self
-            .endpoint_ids()
-            .iter()
-            .filter_map(|id| self.open(id).ok())
-            .collect();
-        let alive: Vec<&SharedFile> = files
-            .iter()
-            .zip(self.beats(files.iter()))
-            .filter_map(|(file, moving)| moving.then_some(file))
-            .collect();
+        let files = self.alive_files();
+        let alive: Vec<&SharedFile> = files.iter().collect();
         if alive.is_empty() {
             return Err((
                 code::ENGINE_NOT_RUNNING,
@@ -135,6 +171,14 @@ impl Service {
     }
 
     fn clear(&self) -> Result<ClearResult, Failure> {
+        self.clear_files()
+            .map(|generation| ClearResult { generation })
+            .ok_or((code::ENGINE_NOT_RUNNING, "no engine file exists".into()))
+    }
+
+    /// Empties the live table of every existing file and raises its `generation`. Returns the
+    /// highest new generation, or `None` when there is no file.
+    fn clear_files(&self) -> Option<u32> {
         let mut generation = None;
         for id in self.endpoint_ids() {
             let Ok(file) = self.open(&id) else { continue };
@@ -145,14 +189,136 @@ impl Service {
             generation = generation.max(Some(new));
         }
         generation
-            .map(|generation| ClearResult { generation })
-            .ok_or((code::ENGINE_NOT_RUNNING, "no engine file exists".into()))
+    }
+
+    fn presets(&self) -> Result<PresetsResult, Failure> {
+        let config = self.read_config().ok();
+        let remembered = TrayState::load(&self.locations.tray).current_preset;
+        let presets = self
+            .presets
+            .list()
+            .into_iter()
+            .map(|listed| {
+                let (ok, error) = match &listed.parsed {
+                    Ok(_) => (true, None),
+                    Err(why) => (false, Some(why.clone())),
+                };
+                // Current only while the config still means what the preset means.
+                let current = remembered.as_deref() == Some(listed.name.as_str())
+                    && matches!((&listed.parsed, &config), (Ok(preset), Some(config)) if preset == config);
+                PresetEntry {
+                    name: listed.name,
+                    ok,
+                    error,
+                    current,
+                }
+            })
+            .collect();
+        Ok(PresetsResult { presets })
+    }
+
+    fn preset_apply(&self, params: &serde_json::Value) -> Result<PresetApplied, Failure> {
+        let PresetParams { name } = parse_params(params)?;
+        let (text, _) = self.presets.read(&name).map_err(preset_failure)?;
+        write_atomic(&self.locations.config, &text)
+            .map_err(|e| (code::INTERNAL, format!("cannot write the config: {e}")))?;
+        // Remembering the name is a convenience: losing it must not fail the apply.
+        let state = TrayState {
+            current_preset: Some(name.clone()),
+            ..TrayState::load(&self.locations.tray)
+        };
+        let _ = state.save(&self.locations.tray);
+        self.clear_files();
+        Ok(PresetApplied { name })
+    }
+
+    fn save(&self, params: &serde_json::Value) -> Result<SaveResult, Failure> {
+        let SaveParams { name, force } = if params.is_null() {
+            SaveParams {
+                name: None,
+                force: false,
+            }
+        } else {
+            parse_params(params)?
+        };
+        if let Some(name) = &name {
+            crate::presets::check_name(name).map_err(|m| (code::BAD_NAME, m))?;
+        }
+        let base = self.read_config()?;
+        let (laid, values) = self.live_values(&base);
+        let config = base.with_values(&laid);
+        let text = config.to_json();
+        if Config::parse(&text).is_err() {
+            return Err((code::INTERNAL, "the config could not be written".into()));
+        }
+        let values = u32::try_from(values).unwrap_or(u32::MAX);
+        match name {
+            None => {
+                write_atomic(&self.locations.config, &text)
+                    .map_err(|e| (code::INTERNAL, format!("cannot write the config: {e}")))?;
+                self.clear_files();
+                Ok(SaveResult {
+                    target: SaveTarget::Config,
+                    name: None,
+                    values,
+                })
+            }
+            Some(name) => {
+                self.presets
+                    .write(&name, &text, force)
+                    .map_err(preset_failure)?;
+                Ok(SaveResult {
+                    target: SaveTarget::Preset,
+                    name: Some(name),
+                    values,
+                })
+            }
+        }
+    }
+
+    /// The live values of the first engine that is alive, by path, for the paths `config`
+    /// has; and how many there are.
+    fn live_values(&self, config: &Config) -> (Vec<(String, f32)>, usize) {
+        let files = self.alive_files();
+        let Some(file) = files.first() else {
+            return (Vec::new(), 0);
+        };
+        let names = config.live_paths();
+        let mut values = Vec::new();
+        file.block()
+            .live
+            .changes(&mut LiveCursor::new(), |key, value| {
+                if let Some(path) = names.iter().find(|name| key_hash(name) == key) {
+                    values.push((path.clone(), value));
+                }
+            });
+        let count = values.len();
+        (values, count)
+    }
+
+    /// The endpoint files whose engine is processing audio right now.
+    fn alive_files(&self) -> Vec<SharedFile> {
+        let files: Vec<SharedFile> = self
+            .endpoint_ids()
+            .iter()
+            .filter_map(|id| self.open(id).ok())
+            .collect();
+        let moving = self.beats(files.iter());
+        files
+            .into_iter()
+            .zip(moving)
+            .filter_map(|(file, moving)| moving.then_some(file))
+            .collect()
     }
 
     fn read_config(&self) -> Result<Config, Failure> {
         let no_config = |why: String| (code::NO_CONFIG, why);
-        let text = fs::read_to_string(&self.config_path)
-            .map_err(|e| no_config(format!("cannot read {}: {e}", self.config_path.display())))?;
+        let text = fs::read_to_string(&self.locations.config).map_err(|e| {
+            no_config(format!(
+                "cannot read {}: {e}",
+                self.locations.config.display()
+            ))
+        })?;
         Config::parse(&text).map_err(|e| no_config(format!("the config is not valid: {e}")))
     }
 
@@ -166,7 +332,7 @@ impl Service {
     /// The endpoints that have a file in the run folder, and `default` always.
     fn endpoint_ids(&self) -> Vec<String> {
         let mut ids = vec![DEFAULT_ENDPOINT.to_string()];
-        if let Ok(entries) = fs::read_dir(&self.run_dir) {
+        if let Ok(entries) = fs::read_dir(&self.locations.run_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().is_some_and(|e| e == "bin")
@@ -182,7 +348,7 @@ impl Service {
     }
 
     fn open(&self, id: &str) -> Result<SharedFile, IpcError> {
-        SharedFile::open_existing(&self.run_dir.join(format!("{id}.bin")))
+        SharedFile::open_existing(&self.locations.run_dir.join(format!("{id}.bin")))
     }
 
     /// For each file: did its heartbeat move while we looked (and is the engine not stopped)?
@@ -197,6 +363,16 @@ impl Service {
                 file.block().status.mode.load(Acquire) != MODE_STOPPED && beat(file) != before
             })
             .collect()
+    }
+}
+
+fn preset_failure(error: PresetError) -> Failure {
+    match error {
+        PresetError::BadName(message) => (code::BAD_NAME, message),
+        PresetError::NotFound => (code::PRESET_NOT_FOUND, error.to_string()),
+        PresetError::Bad(message) => (code::BAD_PRESET, message),
+        PresetError::Exists => (code::PRESET_EXISTS, error.to_string()),
+        PresetError::Io(e) => (code::INTERNAL, e.to_string()),
     }
 }
 
@@ -256,7 +432,8 @@ mod tests {
     use sfx_ipc::SharedFile;
     use sfx_ipc::layout::{LIVE_ENTRIES, MODE_ACTIVE, MODE_STOPPED, key_hash};
     use sfx_ipc::protocol::{
-        ClearResult, EngineState, ParamsResult, SetResult, StatusResult, code,
+        ClearResult, EngineState, ParamsResult, PresetApplied, PresetsResult, SaveResult,
+        SaveTarget, SetResult, StatusResult, code,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -272,6 +449,7 @@ mod tests {
 
     struct Fixture {
         dir: PathBuf,
+        locations: Locations,
         service: Service,
     }
 
@@ -280,15 +458,35 @@ mod tests {
             let dir = std::env::temp_dir()
                 .join("sfx-tray-tests")
                 .join(format!("{}-{name}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
             fs::create_dir_all(dir.join("run")).unwrap();
-            let service = Service::new(dir.join("config.json"), dir.join("run"))
-                .with_probe(Duration::from_millis(15));
-            Self { dir, service }
+            let locations = Locations::under(&dir);
+            let service = Service::new(locations.clone()).with_probe(Duration::from_millis(15));
+            Self {
+                dir,
+                locations,
+                service,
+            }
         }
 
         fn with_config(self, text: &str) -> Self {
-            fs::write(self.dir.join("config.json"), text).unwrap();
+            fs::create_dir_all(self.locations.config.parent().unwrap()).unwrap();
+            fs::write(&self.locations.config, text).unwrap();
             self
+        }
+
+        fn with_preset(self, name: &str, text: &str) -> Self {
+            fs::create_dir_all(&self.locations.presets_dir).unwrap();
+            fs::write(
+                self.locations.presets_dir.join(format!("{name}.json")),
+                text,
+            )
+            .unwrap();
+            self
+        }
+
+        fn config_text(&self) -> String {
+            fs::read_to_string(&self.locations.config).unwrap()
         }
 
         fn engine_file(&self) -> PathBuf {
@@ -593,6 +791,259 @@ mod tests {
         assert_eq!(result.generation, before + 1);
         assert_eq!(shared.block().header.generation.load(Acquire), before + 1);
         assert_eq!(shared.block().live.get(key_hash("pre.gain_db")), None);
+    }
+
+    const LOUD: &str = r#"{ "version": 1, "chain": [
+        { "type": "preamp", "id": "pre", "gain_db": 6 },
+        { "type": "balance", "id": "bal", "balance": 0.0 }
+    ] }"#;
+
+    /// An engine that is alive, with the shared file open for the test to look into.
+    fn alive(fixture: &Fixture) -> (FakeEngine, SharedFile) {
+        let engine = FakeEngine::start(&fixture.engine_file());
+        let shared = SharedFile::open_existing(&fixture.engine_file()).unwrap();
+        (engine, shared)
+    }
+
+    #[test]
+    fn presets_of_a_missing_folder_is_an_empty_list() {
+        let fixture = Fixture::new("presets-none");
+        let list: PresetsResult = fixture.result("presets", Value::Null);
+        assert!(list.presets.is_empty());
+    }
+
+    #[test]
+    fn presets_lists_good_and_broken_files_and_marks_none_current_at_first() {
+        let fixture = Fixture::new("presets-list")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_preset("Broken", "{ nope");
+        let list: PresetsResult = fixture.result("presets", Value::Null);
+        let names: Vec<_> = list
+            .presets
+            .iter()
+            .map(|p| (p.name.as_str(), p.ok, p.current))
+            .collect();
+        assert_eq!(names, [("Broken", false, false), ("Loud", true, false)]);
+        assert!(list.presets[0].error.is_some());
+        assert!(list.presets[1].error.is_none());
+    }
+
+    #[test]
+    fn preset_apply_writes_the_preset_into_the_config_and_marks_it_current() {
+        let fixture = Fixture::new("apply")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD);
+        let applied: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+        assert_eq!(applied.name, "Loud");
+        assert_eq!(fixture.config_text(), LOUD);
+        assert!(!fixture.locations.config.with_extension("json.tmp").exists());
+
+        let list: PresetsResult = fixture.result("presets", Value::Null);
+        assert!(list.presets[0].current);
+    }
+
+    #[test]
+    fn a_hand_edit_of_the_config_removes_the_current_mark() {
+        let fixture = Fixture::new("apply-edit")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD);
+        let _: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+        fs::write(&fixture.locations.config, CONFIG).unwrap();
+        let list: PresetsResult = fixture.result("presets", Value::Null);
+        assert!(!list.presets[0].current);
+    }
+
+    #[test]
+    fn a_config_that_means_the_same_keeps_the_mark_even_when_written_differently() {
+        let fixture = Fixture::new("apply-same")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD);
+        let _: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+        fs::write(&fixture.locations.config, LOUD.replace("  ", "")).unwrap();
+        let list: PresetsResult = fixture.result("presets", Value::Null);
+        assert!(list.presets[0].current);
+    }
+
+    #[test]
+    fn preset_apply_of_a_missing_broken_or_badly_named_preset_changes_nothing() {
+        let fixture = Fixture::new("apply-errors")
+            .with_config(CONFIG)
+            .with_preset("Broken", "{ nope");
+        assert_eq!(
+            fixture.error_code("preset_apply", json!({"name": "Nothing"})),
+            code::PRESET_NOT_FOUND
+        );
+        assert_eq!(
+            fixture.error_code("preset_apply", json!({"name": "Broken"})),
+            code::BAD_PRESET
+        );
+        assert_eq!(
+            fixture.error_code("preset_apply", json!({"name": "..\\x"})),
+            code::BAD_NAME
+        );
+        assert_eq!(
+            fixture.error_code("preset_apply", json!({})),
+            code::BAD_PARAMS
+        );
+        assert_eq!(fixture.config_text(), CONFIG);
+    }
+
+    #[test]
+    fn preset_apply_empties_the_live_table_and_raises_the_generation() {
+        let fixture = Fixture::new("apply-clear")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD);
+        let (_engine, shared) = alive(&fixture);
+        shared
+            .block()
+            .live
+            .set(key_hash("pre.gain_db"), -9.0)
+            .unwrap();
+        let before = shared.block().header.generation.load(Acquire);
+
+        let _: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+
+        assert_eq!(shared.block().live.get(key_hash("pre.gain_db")), None);
+        assert_eq!(shared.block().header.generation.load(Acquire), before + 1);
+    }
+
+    #[test]
+    fn preset_apply_works_without_an_engine_and_makes_no_engine_file() {
+        let fixture = Fixture::new("apply-no-engine")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD);
+        let _: PresetApplied = fixture.result("preset_apply", json!({"name": "Loud"}));
+        assert_eq!(fixture.config_text(), LOUD);
+        assert!(!fixture.engine_file().exists());
+    }
+
+    #[test]
+    fn save_without_a_name_writes_the_live_values_into_the_config_and_clears() {
+        let fixture = Fixture::new("save-config").with_config(CONFIG);
+        let (_engine, shared) = alive(&fixture);
+        shared
+            .block()
+            .live
+            .set(key_hash("pre.gain_db"), -9.0)
+            .unwrap();
+        shared
+            .block()
+            .live
+            .set(key_hash("gone.gain_db"), 1.0)
+            .unwrap();
+        let before = shared.block().header.generation.load(Acquire);
+
+        let result: SaveResult = fixture.result("save", json!({}));
+
+        assert_eq!(result.target, SaveTarget::Config);
+        assert_eq!(result.name, None);
+        assert_eq!(result.values, 1);
+        let saved = sfx_engine::Config::parse(&fixture.config_text()).unwrap();
+        assert_eq!(
+            saved,
+            sfx_engine::Config::parse(CONFIG)
+                .unwrap()
+                .with_values(&[("pre.gain_db".to_string(), -9.0)])
+        );
+        assert_eq!(shared.block().live.get(key_hash("pre.gain_db")), None);
+        assert_eq!(shared.block().header.generation.load(Acquire), before + 1);
+    }
+
+    #[test]
+    fn save_with_params_null_means_the_config() {
+        let fixture = Fixture::new("save-null").with_config(CONFIG);
+        let result: SaveResult = fixture.result("save", Value::Null);
+        assert_eq!(result.target, SaveTarget::Config);
+    }
+
+    #[test]
+    fn save_without_an_engine_writes_the_config_as_it_is() {
+        let fixture = Fixture::new("save-no-engine").with_config(CONFIG);
+        let result: SaveResult = fixture.result("save", json!({}));
+        assert_eq!(result.values, 0);
+        assert_eq!(
+            sfx_engine::Config::parse(&fixture.config_text()).unwrap(),
+            sfx_engine::Config::parse(CONFIG).unwrap()
+        );
+    }
+
+    #[test]
+    fn save_does_not_take_values_from_an_engine_that_is_not_moving() {
+        let fixture = Fixture::new("save-frozen").with_config(CONFIG);
+        let shared = SharedFile::open_or_create(&fixture.engine_file()).unwrap();
+        shared.block().status.mode.store(MODE_ACTIVE, Release);
+        shared
+            .block()
+            .live
+            .set(key_hash("pre.gain_db"), -9.0)
+            .unwrap();
+        let result: SaveResult = fixture.result("save", json!({}));
+        assert_eq!(result.values, 0);
+    }
+
+    #[test]
+    fn save_without_a_config_says_no_config() {
+        let fixture = Fixture::new("save-no-config");
+        assert_eq!(fixture.error_code("save", json!({})), code::NO_CONFIG);
+        assert!(!fixture.locations.config.exists());
+    }
+
+    #[test]
+    fn save_with_a_name_makes_a_preset_and_leaves_config_and_live_values_alone() {
+        let fixture = Fixture::new("save-preset").with_config(CONFIG);
+        let (_engine, shared) = alive(&fixture);
+        shared
+            .block()
+            .live
+            .set(key_hash("pre.gain_db"), -9.0)
+            .unwrap();
+        let before = shared.block().header.generation.load(Acquire);
+
+        let result: SaveResult = fixture.result("save", json!({"name": "Mine"}));
+
+        assert_eq!(result.target, SaveTarget::Preset);
+        assert_eq!(result.name.as_deref(), Some("Mine"));
+        assert_eq!(result.values, 1);
+        let text = fs::read_to_string(fixture.locations.presets_dir.join("Mine.json")).unwrap();
+        let preset = sfx_engine::Config::parse(&text).unwrap();
+        assert_eq!(
+            preset,
+            sfx_engine::Config::parse(CONFIG)
+                .unwrap()
+                .with_values(&[("pre.gain_db".to_string(), -9.0)])
+        );
+        assert_eq!(fixture.config_text(), CONFIG);
+        assert_eq!(shared.block().live.get(key_hash("pre.gain_db")), Some(-9.0));
+        assert_eq!(shared.block().header.generation.load(Acquire), before);
+    }
+
+    #[test]
+    fn save_with_an_existing_name_needs_force() {
+        let fixture = Fixture::new("save-force")
+            .with_config(CONFIG)
+            .with_preset("Mine", LOUD);
+        assert_eq!(
+            fixture.error_code("save", json!({"name": "Mine"})),
+            code::PRESET_EXISTS
+        );
+        let result: SaveResult = fixture.result("save", json!({"name": "Mine", "force": true}));
+        assert_eq!(result.target, SaveTarget::Preset);
+        let text = fs::read_to_string(fixture.locations.presets_dir.join("Mine.json")).unwrap();
+        assert_eq!(
+            sfx_engine::Config::parse(&text).unwrap(),
+            sfx_engine::Config::parse(CONFIG).unwrap()
+        );
+    }
+
+    #[test]
+    fn save_with_a_bad_name_writes_nothing() {
+        let fixture = Fixture::new("save-bad-name").with_config(CONFIG);
+        assert_eq!(
+            fixture.error_code("save", json!({"name": "a/b"})),
+            code::BAD_NAME
+        );
+        assert!(!fixture.locations.presets_dir.exists());
     }
 
     #[test]

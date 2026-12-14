@@ -719,6 +719,66 @@ The five commands were pasted at once, so the whole run took about 0.3 s (17 hea
 blocks), which is why the levels still showed the glide. Not seen in the paste: the `status` after
 `clear` (the table empty and the sound back), and the owner's ear on the clicks.
 
+### D-58 · M4 step 3: presets, `save` and the files of the tray
+`preset apply <name>` writes the preset's text atomically (temp file, then rename) into
+`config.json`, then does what D-54 says: empties the live table and raises the `generation`.
+It writes `config.json` only; per endpoint files come with step 4. `save` has two forms:
+without a name it writes the config with the live values laid over it into `config.json`, then
+clears; `save <name>` writes a new preset `presets\<name>.json` and leaves `config.json` and the
+live values alone (refines the owner's "clear after save": clearing after a named save would drop
+the very tweak the owner just saved). A name is letters, digits, spaces, `-`, `_` (64 at most);
+an existing preset needs `--force`. The live values come from the first endpoint whose engine is
+alive; none alive means the config as it is. `tray.json` (`{"version":1,"current_preset":...}`,
+next to `presets\`) holds the name of the last preset applied; the menu and `presets` mark it
+only while `config.json` still parses to the same `Config` as that preset, so a hand edit or a
+`save` removes the mark. A file in `presets\` that does not parse is not offered (`presets` lists
+it with `ok: false` and the reason, `apply` answers `bad_preset` and touches nothing). On first
+start the tray writes `Flat`, `Bass boost` and `Vocal` if the `presets\` folder does not exist; they
+carry node ids so they can be moved live, and are the owner's afterwards. Rejected: autosave after
+1 s now (D-47; only `sfx-ctl` moves values until the interface, M6), "current preset" as a plain
+remembered name (it lies after any edit), a preset format of its own (D-50).
+
+**Step 3a checked:** `Config` is written back with `to_json` (ids kept, absent ids left out) and
+`Config::with_values` lays values on paths; the tray's `Service` has `presets`, `preset_apply`
+and `save` (error codes `bad_name`, `preset_not_found`, `preset_exists`, `bad_preset`), a
+`PresetStore` (name check incl. Windows device names, list sorted without regard to case, the
+three bundled presets written when the folder does not exist), `write_atomic` and `TrayState`;
+`sfx-ctl preset list|apply` and `save [name] [--force]`. 53 tests in the `sfx-tray` library, 11
+on the real pipe, 7 + 6 in `sfx-ctl`, 138 in `sfx-engine`. A preset that is applied is copied as
+text, not re-written, so the owner's formatting stays; `save` writes the normalised JSON.
+Not yet run on the desktop.
+
+**Step 3a on the desktop** (HyperX Cloud 2, EFX, release DLL, `sfx-tray` + `sfx-ctl`): the
+bundled presets were written and listed; `preset apply "Bass boost"` changed the sound and the
+list marked it; `set pre.gain_db -6` then `save "Mine"` wrote `Mine.json` (1 live value) and left
+the live value in place; `save` wrote `-6.0` into `config.json` and cleared (`swaps 2`: a file
+reload is a whole-graph swap by design, D-38); the list then marked nothing, as meant. **Found in
+the `apo.log` of that run:** after `save`, the APO dropped the live values at 02:41:04.108 but read
+the new file at 02:41:04.405, so for about 300 ms the sound went back to the old file's value
+(preamp -5 dB instead of -11 dB: 6 dB louder) before the new file brought it down again. The
+cause is the two looks of the control thread (shared memory every 10 ms, the file every 500 ms);
+D-54 had the order "file, then empty, then generation" but not that the APO must read the file
+when it sees the generation. **Fixed:** `live_tick` reads the file right after it dropped the live
+values (`file_tick`), so the file and the end of the overlay reach the audio thread together; a
+test with a 300 ms file look and a 10 ms memory look failed with a drop of 0.249 before the fix and
+passes after it. The `save` and `apply` of the owner's run were not checked by ear after the fix;
+the DLL must be registered again for it.
+
+### D-59 · M4 step 3: the icon, the menu and the process
+The icon is the file `crates/sfx-tray/assets/tray.ico`, included in the program; a placeholder
+made by a script until the owner draws one (same name, no code change). The menu lists the good
+presets alphabetically with the current one checked, then "Open presets folder", "Start with
+Windows" (a value `system-audio-fx` in `HKCU\...\Run`, the check read from the registry, off by
+default) and "Exit". The tray looks at `presets\` about every 2 s and rebuilds the menu when
+the list changed. One instance through the mutex `Local\system-audio-fx-tray` (the pipe's first
+instance of D-57 stays as the second guard). In release `sfx-tray` is a GUI program
+(`windows_subsystem = "windows"` without `debug_assertions`), in debug a console one; errors go to
+`logs\tray.log`, rotated like `apo.log`. A failing menu click is logged, not shown (notifications
+are step 6). Done in two parts: **3a** presets, `save` and the first-start presets (service, pipe,
+`sfx-ctl`), **3b** icon, menu, mutex, autostart and the GUI process. Rejected: two icons by engine
+state and a status line in the menu (both need the tray to ask the engine all the time), one
+binary per mode.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

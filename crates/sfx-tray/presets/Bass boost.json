@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "headroom": "auto",
+  "chain": [
+    { "type": "preamp", "id": "pre", "gain_db": 0 },
+    {
+      "type": "eq",
+      "id": "eq",
+      "bands": [
+        { "type": "low_shelf", "freq": 100, "gain_db": 5 },
+        { "type": "peaking", "freq": 250, "gain_db": 2, "q": 1.0 }
+      ]
+    }
+  ]
+}

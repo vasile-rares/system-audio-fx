@@ -1,0 +1,7 @@
+{
+  "version": 1,
+  "headroom": "auto",
+  "chain": [
+    { "type": "preamp", "id": "pre", "gain_db": 0 }
+  ]
+}

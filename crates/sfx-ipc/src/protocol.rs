@@ -18,6 +18,9 @@ pub mod method {
     pub const PARAMS: &str = "params";
     pub const SET: &str = "set";
     pub const CLEAR: &str = "clear";
+    pub const PRESETS: &str = "presets";
+    pub const PRESET_APPLY: &str = "preset_apply";
+    pub const SAVE: &str = "save";
 }
 
 pub mod code {
@@ -29,6 +32,10 @@ pub mod code {
     pub const UNKNOWN_PARAMETER: &str = "unknown_parameter";
     pub const KEY_COLLISION: &str = "key_collision";
     pub const TABLE_FULL: &str = "table_full";
+    pub const BAD_NAME: &str = "bad_name";
+    pub const PRESET_NOT_FOUND: &str = "preset_not_found";
+    pub const PRESET_EXISTS: &str = "preset_exists";
+    pub const BAD_PRESET: &str = "bad_preset";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -198,6 +205,59 @@ pub struct ClearResult {
     pub generation: u32,
 }
 
+/// One file of the presets folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetEntry {
+    pub name: String,
+    /// `false` when the file does not parse as a config; `error` says why.
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The last preset applied, and `config.json` still means the same as it.
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetsResult {
+    pub presets: Vec<PresetEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetParams {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetApplied {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveParams {
+    /// A new preset's name; without it the config file is written.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Overwrite a preset of that name.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SaveTarget {
+    Config,
+    Preset,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SaveResult {
+    pub target: SaveTarget,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// How many live values were laid over the config before it was written.
+    pub values: u32,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -301,6 +361,63 @@ mod tests {
         let value = serde_json::to_value(&endpoint).unwrap();
         assert_eq!(value["engine"], "not_running");
         assert!(value.get("meters").is_none());
+    }
+
+    #[test]
+    fn a_good_preset_has_no_error_field_and_a_bad_one_has_the_reason() {
+        let good = PresetEntry {
+            name: "Flat".into(),
+            ok: true,
+            error: None,
+            current: true,
+        };
+        assert_eq!(
+            serde_json::to_value(&good).unwrap(),
+            json!({"name": "Flat", "ok": true, "current": true})
+        );
+        let bad = PresetEntry {
+            name: "Broken".into(),
+            ok: false,
+            error: Some("not json".into()),
+            current: false,
+        };
+        let text = serde_json::to_string(&bad).unwrap();
+        assert_eq!(serde_json::from_str::<PresetEntry>(&text).unwrap(), bad);
+    }
+
+    #[test]
+    fn save_params_can_be_empty_and_mean_the_config_without_force() {
+        let params: SaveParams = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(params.name, None);
+        assert!(!params.force);
+        let params: SaveParams =
+            serde_json::from_value(json!({"name": "Mine", "force": true})).unwrap();
+        assert_eq!(params.name.as_deref(), Some("Mine"));
+        assert!(params.force);
+        // Null params (what the client sends for "no params") are the same as none.
+        assert!(serde_json::from_value::<SaveParams>(Value::Null).is_err());
+    }
+
+    #[test]
+    fn a_save_result_names_what_was_written() {
+        let result = SaveResult {
+            target: SaveTarget::Preset,
+            name: Some("Mine".into()),
+            values: 2,
+        };
+        assert_eq!(
+            serde_json::to_value(&result).unwrap(),
+            json!({"target": "preset", "name": "Mine", "values": 2})
+        );
+        let config = SaveResult {
+            target: SaveTarget::Config,
+            name: None,
+            values: 0,
+        };
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            json!({"target": "config", "values": 0})
+        );
     }
 
     #[test]

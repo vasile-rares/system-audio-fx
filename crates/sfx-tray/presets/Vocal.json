@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "headroom": "auto",
+  "chain": [
+    { "type": "preamp", "id": "pre", "gain_db": 0 },
+    {
+      "type": "eq",
+      "id": "eq",
+      "bands": [
+        { "type": "high_pass", "freq": 80 },
+        { "type": "peaking", "freq": 3000, "gain_db": 3, "q": 1.0 },
+        { "type": "high_shelf", "freq": 8000, "gain_db": 1.5 }
+      ]
+    }
+  ]
+}

@@ -16,7 +16,7 @@ use sfx_ipc::client::{ClientError, PipeClient};
 use sfx_ipc::layout::{MODE_ACTIVE, key_hash};
 use sfx_ipc::protocol::{EngineState, PROTOCOL_VERSION, code};
 use sfx_tray::server::ServerHandle;
-use sfx_tray::service::Service;
+use sfx_tray::service::{Locations, Service};
 
 const CONFIG: &str = r#"{ "version": 1, "chain": [
     { "type": "preamp", "id": "pre", "gain_db": -3 } ] }"#;
@@ -32,14 +32,15 @@ impl Setup {
             .join("sfx-tray-pipe-tests")
             .join(format!("{}-{name}", std::process::id()));
         fs::create_dir_all(dir.join("run")).unwrap();
-        fs::write(dir.join("config.json"), CONFIG).unwrap();
+        let locations = Locations::under(&dir);
+        fs::create_dir_all(locations.config.parent().unwrap()).unwrap();
+        fs::write(&locations.config, CONFIG).unwrap();
         let pipe = format!(r"\\.\pipe\sfx-test-{}-{name}", std::process::id());
         Self { dir, pipe }
     }
 
     fn service(&self) -> Service {
-        Service::new(self.dir.join("config.json"), self.dir.join("run"))
-            .with_probe(Duration::from_millis(15))
+        Service::new(Locations::under(&self.dir)).with_probe(Duration::from_millis(15))
     }
 
     fn start(&self) -> ServerHandle {
@@ -244,4 +245,40 @@ fn stopping_the_server_closes_the_pipe() {
     ));
     // The connection that was open is gone too.
     assert!(client.params().is_err());
+}
+
+#[test]
+fn presets_can_be_listed_applied_and_saved_through_the_pipe() {
+    let setup = Setup::new("presets");
+    let locations = Locations::under(&setup.dir);
+    fs::create_dir_all(&locations.presets_dir).unwrap();
+    let loud = r#"{ "version": 1, "chain": [ { "type": "preamp", "id": "pre", "gain_db": 6 } ] }"#;
+    fs::write(locations.presets_dir.join("Loud.json"), loud).unwrap();
+    let server = setup.start();
+    let mut client = setup.client();
+
+    let names: Vec<String> = client
+        .presets()
+        .unwrap()
+        .presets
+        .into_iter()
+        .map(|p| p.name)
+        .collect();
+    assert_eq!(names, ["Loud"]);
+
+    assert_eq!(client.preset_apply("Loud").unwrap().name, "Loud");
+    assert_eq!(fs::read_to_string(&locations.config).unwrap(), loud);
+    assert!(client.presets().unwrap().presets[0].current);
+
+    let saved = client.save(Some("Mine"), false).unwrap();
+    assert_eq!(saved.name.as_deref(), Some("Mine"));
+    assert!(locations.presets_dir.join("Mine.json").exists());
+    let error = client.save(Some("Mine"), false).unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Remote { code: c, .. } if c == code::PRESET_EXISTS),
+        "{error}"
+    );
+    assert!(client.save(Some("Mine"), true).is_ok());
+    assert!(client.save(None, false).is_ok());
+    server.stop();
 }

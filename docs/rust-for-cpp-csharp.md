@@ -280,6 +280,29 @@ Without it, Rust may reorder fields.
 - **`if let ... && let ...`** (edition 2024) chains patterns in one `if`, like several `is`
   patterns joined with `&&` in C#.
 
+## Presets and files (M4 step 3a)
+
+- **`include_str!("../presets/Flat.json")`** puts a file's text into the program at compile time,
+  as a `&'static str`: like an embedded resource in C#, or `#embed` in C23. The path is
+  relative to the source file. A missing file is a compile error, not a run-time one.
+- **`#[derive(Serialize)]` next to `Deserialize`**: the same attributes (`rename_all`, `tag`,
+  `skip_serializing_if = "Option::is_none"`) steer both directions, so a config written with
+  `to_json` is read back by `parse`; a test checks the round trip. `unwrap_or_default()` on the
+  `Result` of the write gives an empty string if it ever failed, and the caller parses the text
+  again before it writes a file.
+- **`#[serde(default)]` on a whole struct** fills every missing field from `Default::default()`:
+  `tray.json` from an older or newer build loads, and a broken or missing file is the default.
+- **`Result::inspect_err`** runs a closure on the error and passes the `Result` on unchanged:
+  here it removes the temporary file when the rename fails, before `?` leaves the function.
+- **Atomic write:** `fs::write(temp)` then `fs::rename(temp, path)`; on Windows `rename`
+  replaces the target (std uses `MoveFileExW` with replace), so a reader gets the old file or the
+  new one. It is the same idea as writing to a temp file and calling `File.Replace` in C#.
+- **Error enums with `thiserror`** (`PresetError`) keep each failure a case the caller can
+  match (`NotFound`, `Exists`, `Bad(..)`), and `#[from] io::Error` makes `?` convert file
+  errors. `preset_failure` is the one place that turns a case into a protocol error code.
+- **Sorting with a key:** `sort_by_key(|p| p.name.to_lowercase())` is `OrderBy(p => p.Name
+  .ToLower())` in C#; it allocates one string per element, which is fine for a menu.
+
 ## Numeric casts with `as` (M1)
 
 `as` between numeric types never panics. Float to integer **saturates**: `-5.0 as u32` is

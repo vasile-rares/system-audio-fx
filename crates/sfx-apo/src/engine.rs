@@ -174,6 +174,10 @@ impl ControlLoop {
         if renewed {
             log::info("the tray saved its changes: the live values are dropped");
             self.controller.drop_overlay();
+            // The tray writes the file before it raises the generation, so the new file is
+            // there. Read it now: left to the slower file look, the sound would go back to the
+            // old file for a moment, and then to the new one.
+            self.file_tick();
         }
         for (key, value) in moved {
             match self.keys.get(&key) {
@@ -805,6 +809,39 @@ mod tests {
             .generation
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         run_until(&mut effect, 0.251_19);
+    }
+
+    #[test]
+    fn saving_the_live_values_into_the_file_does_not_move_the_sound() {
+        // What the tray does for `save`: the file with the live values in it, then an empty
+        // table, then a new generation. The file is only looked at every 300 ms here, the
+        // shared memory every 10 ms: the sound must not go back to the old file in between.
+        let dir = TempDir::new("live-save");
+        write(&dir.config(), &named_gain("-12"));
+        let mut effect = EngineEffect::new(dir.config())
+            .with_poll_interval(Duration::from_millis(300))
+            .with_live_file(dir.0.join("live.bin"));
+        effect.prepare(STEREO_48K);
+        let tray = tray_view(&dir);
+        set_live(&tray, "pre.gain_db", -6.0206);
+        run_until(&mut effect, 0.5);
+
+        write(&dir.config(), &named_gain(MINUS_6_DB));
+        tray.block().live.clear();
+        tray.block()
+            .header
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+
+        let until = Instant::now() + Duration::from_millis(450);
+        let mut worst = 0.0_f32;
+        while Instant::now() < until {
+            for sample in block(&mut effect, 1.0) {
+                worst = worst.max((sample - 0.5).abs());
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(worst < 0.01, "the sound moved by {worst}");
     }
 
     #[test]

@@ -9,7 +9,7 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use sfx_ipc::client::PipeClient;
 use sfx_ipc::paths::PIPE_NAME;
-use sfx_ipc::protocol::{EndpointStatus, EngineState, StatusResult};
+use sfx_ipc::protocol::{EndpointStatus, EngineState, PresetsResult, SaveTarget, StatusResult};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -43,6 +43,26 @@ pub enum Command {
     },
     /// Forgets every live value; the config file shows again.
     Clear,
+    /// Presets: files in `%ProgramData%\system-audio-fx\presets`.
+    #[command(subcommand)]
+    Preset(PresetCommand),
+    /// Saves the sound as it is now. Without a name: into the config file (the live values
+    /// become part of it). With a name: as a new preset, leaving the config and the live
+    /// values as they are.
+    Save {
+        name: Option<String>,
+        /// Replaces a preset of that name.
+        #[arg(long)]
+        force: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PresetCommand {
+    /// Lists the presets: `*` is the current one, `!` a file that is not usable.
+    List,
+    /// Writes a preset into the config file and forgets the live values.
+    Apply { name: String },
 }
 
 pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
@@ -73,6 +93,28 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
                 cleared.generation
             )?;
         }
+        Command::Preset(PresetCommand::List) => {
+            write!(out, "{}", render_presets(&client.presets()?))?;
+        }
+        Command::Preset(PresetCommand::Apply { name }) => {
+            let applied = client.preset_apply(&name).context("apply was refused")?;
+            writeln!(out, "preset {} applied", applied.name)?;
+        }
+        Command::Save { name, force } => {
+            let saved = client
+                .save(name.as_deref(), force)
+                .context("save was refused")?;
+            match (saved.target, saved.name) {
+                (SaveTarget::Preset, Some(name)) => {
+                    writeln!(out, "preset {name} saved ({} live values)", saved.values)?;
+                }
+                _ => writeln!(
+                    out,
+                    "config saved ({} live values), live values cleared",
+                    saved.values
+                )?,
+            }
+        }
     }
     Ok(())
 }
@@ -89,6 +131,22 @@ fn db(level: f32) -> String {
 fn db_list(levels: &[f32]) -> String {
     let items: Vec<String> = levels.iter().map(|&l| db(l)).collect();
     format!("{} dB", items.join(" "))
+}
+
+fn render_presets(list: &PresetsResult) -> String {
+    if list.presets.is_empty() {
+        return "no presets\n".to_string();
+    }
+    let mut text = String::new();
+    for preset in &list.presets {
+        let line = match (&preset.error, preset.current) {
+            (Some(why), _) => format!("! {} (not usable: {why})", preset.name),
+            (None, true) => format!("* {}", preset.name),
+            (None, false) => format!("  {}", preset.name),
+        };
+        let _ = writeln!(text, "{line}");
+    }
+    text
 }
 
 fn render_status(status: &StatusResult) -> String {
@@ -209,6 +267,59 @@ mod tests {
             endpoints: vec![EndpointStatus::not_running("default")],
         });
         assert_eq!(text.trim(), "default: not running");
+    }
+
+    #[test]
+    fn presets_are_listed_with_a_mark_for_the_current_and_the_broken_ones() {
+        use sfx_ipc::protocol::{PresetEntry, PresetsResult};
+        let text = render_presets(&PresetsResult {
+            presets: vec![
+                PresetEntry {
+                    name: "Broken".into(),
+                    ok: false,
+                    error: Some("not json".into()),
+                    current: false,
+                },
+                PresetEntry {
+                    name: "Flat".into(),
+                    ok: true,
+                    error: None,
+                    current: false,
+                },
+                PresetEntry {
+                    name: "Loud".into(),
+                    ok: true,
+                    error: None,
+                    current: true,
+                },
+            ],
+        });
+        assert_eq!(text, "! Broken (not usable: not json)\n  Flat\n* Loud\n");
+    }
+
+    #[test]
+    fn no_presets_say_so() {
+        use sfx_ipc::protocol::PresetsResult;
+        let text = render_presets(&PresetsResult { presets: vec![] });
+        assert_eq!(text, "no presets\n");
+    }
+
+    #[test]
+    fn save_takes_an_optional_name_and_force() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["sfx-ctl", "save"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Save {
+                name: None,
+                force: false
+            }
+        ));
+        let cli = Cli::try_parse_from(["sfx-ctl", "save", "Mine", "--force"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Save { name: Some(ref n), force: true } if n == "Mine"
+        ));
     }
 
     #[test]

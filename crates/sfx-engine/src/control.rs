@@ -104,6 +104,19 @@ impl Config {
     pub fn live_paths(&self) -> Vec<String> {
         sorted_paths(&targets_of(self))
     }
+
+    /// A copy with `values` (parameter path and value) laid over it, as the engine hears it
+    /// while they are live. Paths this config does not have and numbers that are not finite
+    /// are skipped. The tray uses it to save the sound it plays.
+    #[must_use]
+    pub fn with_values(&self, values: &[(String, f32)]) -> Config {
+        let overlay: HashMap<String, f32> = values
+            .iter()
+            .filter(|(_, value)| value.is_finite())
+            .cloned()
+            .collect();
+        effective(self, &targets_of(self), &overlay)
+    }
 }
 
 fn targets_of(config: &Config) -> HashMap<String, Target> {
@@ -285,6 +298,40 @@ mod tests {
             Update::Changes(changes) => changes,
             other => panic!("expected changes, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn values_laid_over_a_config_land_on_their_paths() {
+        let config = Config::parse(NAMED).unwrap();
+        let laid = config.with_values(&[
+            ("pre.gain_db".to_string(), -9.0),
+            ("eq.band0.gain_db".to_string(), 2.5),
+            ("bal.balance".to_string(), -0.5),
+            ("nope.gain_db".to_string(), 1.0),
+        ]);
+        assert_eq!(
+            laid.to_json(),
+            Config::parse(
+                r#"{ "version": 1, "headroom": "off", "chain": [
+                { "type": "preamp", "id": "pre", "gain_db": -9 },
+                { "type": "eq", "id": "eq", "bands": [
+                    { "type": "peaking", "freq": 1000, "gain_db": 2.5, "q": 1 },
+                    { "type": "low_pass", "freq": 16000 } ] },
+                { "type": "balance", "id": "bal", "balance": -0.5 },
+                { "type": "preamp", "gain_db": -1 } ] }"#
+            )
+            .unwrap()
+            .to_json()
+        );
+        // The original is not touched.
+        assert_eq!(config, Config::parse(NAMED).unwrap());
+    }
+
+    #[test]
+    fn a_value_that_is_not_a_number_is_not_laid() {
+        let config = Config::parse(NAMED).unwrap();
+        let laid = config.with_values(&[("pre.gain_db".to_string(), f32::NAN)]);
+        assert_eq!(laid, config);
     }
 
     #[test]

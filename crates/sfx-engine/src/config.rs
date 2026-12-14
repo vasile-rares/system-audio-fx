@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::EqBand;
@@ -22,7 +22,7 @@ pub const CONFIG_VERSION: u32 = 1;
 ///
 /// Mistakes are errors, not ignored: unknown fields and types, a missing `version`, a
 /// `version` this build does not know. `Config::compile` turns it into a `Graph`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub version: u32,
@@ -33,7 +33,7 @@ pub struct Config {
     pub chain: Vec<Node>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Headroom {
     /// Lower the volume in front of the chain by the EQs' largest combined boost.
@@ -43,21 +43,21 @@ pub enum Headroom {
 }
 
 /// One effect in the chain.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
     Preamp {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         gain_db: f32,
     },
     Eq {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         bands: Vec<Band>,
     },
     Balance {
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         balance: f32,
     },
@@ -77,7 +77,7 @@ impl Node {
 
 /// One EQ band as written in the file. `q` is optional on `peaking`, `low_pass` and
 /// `high_pass`.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Band {
     Peaking {
@@ -156,6 +156,13 @@ impl Config {
         Ok(config)
     }
 
+    /// The config as the text of a file, which `parse` reads back to the same value. Only
+    /// finite numbers are ever put in a config by this crate; a caller that writes the text
+    /// to disk should still `parse` it first.
+    pub fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+
     /// Ids are part of the live parameter names, so they must be plain and not repeat.
     fn check_ids(&self) -> Result<(), ConfigError> {
         let mut seen: Vec<&str> = Vec::new();
@@ -186,6 +193,27 @@ impl Config {
 mod tests {
     use super::*;
     use crate::BandKind;
+
+    #[test]
+    fn a_config_written_as_json_reads_back_the_same() {
+        let config = Config::parse(ALL_BANDS).unwrap();
+        assert_eq!(Config::parse(&config.to_json()).unwrap(), config);
+    }
+
+    #[test]
+    fn written_json_keeps_ids_and_leaves_out_missing_ones() {
+        let config = Config::parse(
+            r#"{ "version": 1, "headroom": "off", "chain": [
+                { "type": "preamp", "id": "pre", "gain_db": -3 },
+                { "type": "balance", "balance": 0.5 } ] }"#,
+        )
+        .unwrap();
+        let json = config.to_json();
+        assert!(json.contains(r#""id": "pre""#), "{json}");
+        assert!(json.contains(r#""headroom": "off""#), "{json}");
+        assert_eq!(json.matches(r#""id""#).count(), 1, "{json}");
+        assert_eq!(Config::parse(&json).unwrap(), config);
+    }
 
     const ALL_BANDS: &str = r#"{ "version": 1, "chain": [ { "type": "eq", "bands": [
         { "type": "peaking", "freq": 1000, "gain_db": 6, "q": 2 },

@@ -14,8 +14,9 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::protocol::{
-    ClearResult, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION, ParamsResult, Request, Response,
-    SetParams, SetResult, StatusResult, method,
+    ClearResult, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION, ParamsResult, PresetApplied,
+    PresetParams, PresetsResult, Request, Response, SaveParams, SaveResult, SetParams, SetResult,
+    StatusResult, method,
 };
 
 /// Windows says this when every instance of the pipe is serving someone; the server makes a new
@@ -139,6 +140,25 @@ impl PipeClient {
 
     pub fn clear(&mut self) -> Result<ClearResult, ClientError> {
         self.call(method::CLEAR, &Value::Null)
+    }
+
+    pub fn presets(&mut self) -> Result<PresetsResult, ClientError> {
+        self.call(method::PRESETS, &Value::Null)
+    }
+
+    pub fn preset_apply(&mut self, name: &str) -> Result<PresetApplied, ClientError> {
+        self.call(method::PRESET_APPLY, &PresetParams { name: name.into() })
+    }
+
+    /// Without a name the config file is written; with one, a new preset.
+    pub fn save(&mut self, name: Option<&str>, force: bool) -> Result<SaveResult, ClientError> {
+        self.call(
+            method::SAVE,
+            &SaveParams {
+                name: name.map(str::to_string),
+                force,
+            },
+        )
     }
 
     fn read_line(&mut self) -> Result<Option<String>, ClientError> {
