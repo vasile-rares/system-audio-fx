@@ -699,7 +699,8 @@ would see "ok" for a typo); one `set` per endpoint (until step 4 there is one en
 `tokio` with a `current_thread` runtime on a thread named `sfx-pipe`, one task per connection, the
 blocking `Service::handle` on `spawn_blocking`. Features: D-48's `rt`, `net`, `io-util`, `sync`,
 `macros` plus `time` (not used by the server itself, enabled for the runtime driver in tests) and
-`signal` (Ctrl+C in the console build). The first pipe instance is created with
+`signal` (Ctrl+C in the console build; removed again in step 3b, when the tray got its icon and an
+"Exit" item). The first pipe instance is created with
 `first_pipe_instance(true)`: a second tray fails with "Access is denied", which already makes
 the pipe single-instance; the mutex of D-52 is still needed for the icon in step 3. The DACL is
 `D:P(A;;GA;;;<current user SID>)` (protected: nothing inherited) and `reject_remote_clients(true)`;
@@ -778,6 +779,31 @@ are step 6). Done in two parts: **3a** presets, `save` and the first-start prese
 `sfx-ctl`), **3b** icon, menu, mutex, autostart and the GUI process. Rejected: two icons by engine
 state and a status line in the menu (both need the tray to ask the engine all the time), one
 binary per mode.
+
+**Step 3b checked:** `menu` (the model: good presets only, current one marked; item ids to
+actions), `app` (what a click does, called in the tray's own process: the same `Service` as the
+pipe; `perform` returns `Done`, `Exit` or `Open(folder)` so the part that starts Explorer stays in
+`gui`), `instance` (mutex `Local\system-audio-fx-tray`), `autostart` (`HKCU\...\Run`, value
+`system-audio-fx` with the quoted path; the menu check is read from the registry), `log`
+(`logs\tray.log`, 512 KB then `.1`; in debug also on stderr) and `gui` (`tray-icon`: icon from
+resource 1 of `tray.rc` = `assets/tray.ico`, menu rebuilt only when the model changed, checked
+every 2 s and after every click; a loop of `MsgWaitForMultipleObjects` and `PeekMessageW` on the
+main thread instead of timers or `GetMessage`, so clicks, the refresh and the exit are all
+handled in one place). 22 tests for these (the registry tests use a key of their own under HKCU).
+`tokio`'s `signal` feature is gone: Ctrl+C was only for the console build. By hand: the debug
+program started, showed the icon without an error, answered `sfx-ctl preset list` on the pipe,
+a second start exited at once with a line in the log. The ACLs of `ProgramData` already let a
+normal user create files in `presets\`, `logs\` and next to `tray.json` (Users have write-data
+on subfolders), so the scripts did not need to change; files made by an administrator's shell
+(as in the tests so far) belong to that administrator and a normal-user tray could not replace
+`tray.json` there. Release is a GUI program (subsystem 2), debug a console one (3).
+**On the desktop** (release `sfx-tray.exe` started from a normal PowerShell): a click on `Flat` in the
+menu applied it (`preset list` then marked `Flat`); "Start with Windows" wrote
+`HKCU\...\Run\system-audio-fx` with the quoted path of the exe and the second click removed it;
+"Exit" ended the process and the log has `the tray stopped`, with no `ERROR` line in the whole log.
+`save "Test2"` from `sfx-ctl` worked while the tray ran. The owner then confirmed the rest as
+good: the icon (placeholder) and its tooltip, `Test2` showing up in the menu by itself,
+"Open presets folder", and the second start doing nothing visible. M4 step 3 is done.
 
 ## Open
 

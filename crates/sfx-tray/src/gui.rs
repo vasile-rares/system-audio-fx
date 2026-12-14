@@ -1,0 +1,142 @@
+//! The icon, its menu and the Win32 message loop (D-52, D-59). Everything that decides
+//! something is in `app` and `menu`; this file only shows it and passes clicks on.
+
+use std::process::Command;
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
+
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DispatchMessageW, MSG, MsgWaitForMultipleObjects, PM_REMOVE, PeekMessageW, QS_ALLINPUT,
+    TranslateMessage, WM_QUIT,
+};
+
+use crate::app::{App, Outcome};
+use crate::log;
+use crate::menu::{AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, action_for, preset_id};
+
+/// How often the presets folder is looked at (D-59).
+const REFRESH: Duration = Duration::from_secs(2);
+/// How long the loop sleeps when nothing happens; also the longest a click waits.
+const TICK_MS: u32 = 100;
+/// The resource id of the icon in `tray.rc`.
+const ICON_RESOURCE: u16 = 1;
+
+/// Shows the icon and runs until "Exit". Must be called on the thread that will own the icon.
+pub fn run(app: &App) -> Result<(), String> {
+    let (clicks_tx, clicks) = mpsc::channel::<String>();
+    // Called from the message loop, on this thread, when an item is clicked.
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        let _ = clicks_tx.send(event.id.0);
+    })));
+
+    let mut shown = app.model();
+    let icon = Icon::from_resource(ICON_RESOURCE, None).map_err(|e| format!("icon: {e}"))?;
+    let tray = TrayIconBuilder::new()
+        .with_icon(icon)
+        .with_tooltip("System Audio FX")
+        .with_menu(Box::new(
+            build_menu(&shown).map_err(|e| format!("menu: {e}"))?,
+        ))
+        .build()
+        .map_err(|e| format!("tray icon: {e}"))?;
+    log::info("the tray icon is shown");
+
+    let mut last_refresh = Instant::now();
+    loop {
+        if !pump_messages() {
+            return Ok(());
+        }
+        let mut changed = false;
+        while let Ok(id) = clicks.try_recv() {
+            let Some(action) = action_for(&id) else {
+                continue;
+            };
+            match app.perform(&action) {
+                Ok(Outcome::Done) => {}
+                Ok(Outcome::Exit) => return Ok(()),
+                Ok(Outcome::Open(folder)) => {
+                    if let Err(e) = Command::new("explorer").arg(&folder).spawn() {
+                        log::error(&format!("cannot open {}: {e}", folder.display()));
+                    }
+                }
+                Err(why) => log::error(&format!("{action:?} failed: {why}")),
+            }
+            changed = true;
+        }
+        if changed || last_refresh.elapsed() >= REFRESH {
+            last_refresh = Instant::now();
+            refresh(app, &tray, &mut shown);
+        }
+    }
+}
+
+/// Rebuilds the menu when what it should show is not what it shows.
+fn refresh(app: &App, tray: &TrayIcon, shown: &mut MenuModel) {
+    let model = app.model();
+    if model == *shown {
+        return;
+    }
+    match build_menu(&model) {
+        Ok(menu) => {
+            tray.set_menu(Some(Box::new(menu)));
+            *shown = model;
+        }
+        Err(e) => log::error(&format!("cannot rebuild the menu: {e}")),
+    }
+}
+
+fn build_menu(model: &MenuModel) -> Result<Menu, tray_icon::menu::Error> {
+    let menu = Menu::new();
+    if model.presets.is_empty() {
+        menu.append(&MenuItem::new("(no presets)", false, None))?;
+    }
+    for preset in &model.presets {
+        menu.append(&CheckMenuItem::with_id(
+            preset_id(&preset.name),
+            &preset.name,
+            true,
+            preset.current,
+            None,
+        ))?;
+    }
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&MenuItem::with_id(
+        OPEN_FOLDER_ID,
+        "Open presets folder",
+        true,
+        None,
+    ))?;
+    menu.append(&CheckMenuItem::with_id(
+        AUTOSTART_ID,
+        "Start with Windows",
+        true,
+        model.autostart,
+        None,
+    ))?;
+    menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&MenuItem::with_id(EXIT_ID, "Exit", true, None))?;
+    Ok(menu)
+}
+
+/// Waits a little for input, then hands every waiting window message to its window (the icon's
+/// hidden window and its menu live on this thread). `false` when the loop was told to quit.
+fn pump_messages() -> bool {
+    // SAFETY: no handles are waited for, only the message queue of this thread.
+    let _ = unsafe { MsgWaitForMultipleObjects(None::<&[HANDLE]>, false, TICK_MS, QS_ALLINPUT) };
+    let mut message = MSG::default();
+    // SAFETY: `message` is a valid out-pointer; the calls run on the thread that owns the
+    // windows, which is where `PeekMessageW` looks.
+    unsafe {
+        while PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
+            if message.message == WM_QUIT {
+                return false;
+            }
+            let _ = TranslateMessage(&message);
+            DispatchMessageW(&message);
+        }
+    }
+    true
+}

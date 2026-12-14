@@ -1,0 +1,2 @@
+// The icon of sfx-tray.exe: the tray shows it (resource 1) and Explorer shows it for the file.
+1 ICON "assets/tray.ico"

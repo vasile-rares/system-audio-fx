@@ -1,34 +1,61 @@
-//! `sfx-tray`, console build (M4 step 2): runs the pipe server until Ctrl+C. The tray icon and
-//! the menu come in step 3.
+//! `sfx-tray`: the icon, the menu and the pipe the controllers talk to (M4 step 3b).
+//!
+//! In release it is a program without a console window; the log is
+//! `%ProgramData%\system-audio-fx\logs\tray.log`. In debug it keeps its console.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use std::process::ExitCode;
 
 use anyhow::Context;
 use sfx_ipc::paths::PIPE_NAME;
+use sfx_tray::app::App;
+use sfx_tray::autostart::Autostart;
+use sfx_tray::instance::{SingleInstance, TRAY_MUTEX};
 use sfx_tray::presets::PresetStore;
 use sfx_tray::server::ServerHandle;
 use sfx_tray::service::{Locations, Service};
+use sfx_tray::{gui, log};
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
+    log::init();
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            log::error(&format!("{error:#}"));
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let Some(_instance) = SingleInstance::acquire(TRAY_MUTEX)? else {
+        log::warn("the tray is already running; this one exits");
+        return Ok(());
+    };
     let locations = Locations::system();
     if PresetStore::new(locations.presets_dir.clone())
         .install_defaults()
         .context("cannot write the first presets")?
     {
-        println!(
+        log::info(&format!(
             "wrote the first presets to {}",
             locations.presets_dir.display()
-        );
+        ));
     }
-    let service = Service::new(locations);
-    let server = ServerHandle::spawn(PIPE_NAME, service)
-        .with_context(|| format!("cannot listen on {PIPE_NAME}; is another sfx-tray running?"))?;
-    println!("sfx-tray listening on {PIPE_NAME} (Ctrl+C to stop)");
 
-    // The server has its own thread; this one only waits for Ctrl+C.
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(tokio::signal::ctrl_c())?;
+    let server = ServerHandle::spawn(PIPE_NAME, Service::new(locations.clone()))
+        .with_context(|| format!("cannot listen on {PIPE_NAME}"))?;
+    log::info(&format!("listening on {PIPE_NAME}"));
+
+    let app = App::new(
+        Service::new(locations.clone()),
+        locations,
+        Autostart::system(),
+        std::env::current_exe().context("cannot find the program's own path")?,
+    );
+    let shown = gui::run(&app);
     server.stop();
-    println!("stopped");
-    Ok(())
+    log::info("the tray stopped");
+    shown.map_err(anyhow::Error::msg)
 }

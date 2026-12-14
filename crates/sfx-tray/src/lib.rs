@@ -1,9 +1,15 @@
-//! The tray service (M4). Steps 2 and 3a: the pipe server, the commands it answers and the
-//! presets; the icon and the menu come in step 3b.
+//! The tray service (M4): the pipe server and its commands (steps 2, 3a), and the icon with
+//! its menu (step 3b).
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod app;
+pub mod autostart;
 pub mod files;
+pub mod gui;
+pub mod instance;
+pub mod log;
+pub mod menu;
 pub mod presets;
 pub mod security;
 pub mod server;

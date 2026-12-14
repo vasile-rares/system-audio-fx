@@ -303,6 +303,33 @@ Without it, Rust may reorder fields.
 - **Sorting with a key:** `sort_by_key(|p| p.name.to_lowercase())` is `OrderBy(p => p.Name
   .ToLower())` in C#; it allocates one string per element, which is fine for a menu.
 
+## The tray: a message loop, a registry value, a build script (M4 step 3b)
+
+- **The Win32 message loop** is the same thing as in C++: a loop that takes messages from the
+  thread's queue and gives them to the windows (`PeekMessageW`, `TranslateMessage`,
+  `DispatchMessageW`). A crate like `tray-icon` makes a hidden window and a menu on the thread
+  that built them, so that thread must run the loop: that is why it is the main thread, and the
+  pipe server (`tokio`) has a thread of its own. In C# this is `Application.Run()`.
+- **Menu clicks come as events**, not as callbacks that touch our state: the handler only sends
+  the item id into an `mpsc` channel and the loop reads it. That avoids sharing `App` between a
+  handler (`Fn + Send + Sync`, so it could be called from anywhere) and the loop, with no `Mutex`.
+- **`Arc<dyn Fn(..) + Send + Sync>`** is how the crate stores that handler: a reference-counted
+  pointer to a closure, `std::shared_ptr<std::function<...>>` in C++.
+- **The registry** is `RegCreateKeyExW` and friends. Each call returns a `WIN32_ERROR` that is
+  turned into an `io::Result` by one function (`check`); a struct (`Key`) holds the open `HKEY`
+  and its `Drop` closes it, like a `using` around a `RegistryKey` in C#. (`Microsoft.Win32`
+  does the same for you there.)
+- **A build script** (`build.rs`) is a small program Cargo runs before the crate is compiled.
+  Ours calls `embed-resource` to compile `tray.rc` with `rc.exe` and link the icon into the
+  program, which is why `Icon::from_resource(1, ..)` finds it and Explorer shows it for the
+  file. Like a `.rc` file in a Visual Studio project, or `<ApplicationIcon>` in a `.csproj`.
+- **`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`** reads: when the
+  build has no debug assertions (release), mark the program as a Windows GUI program, so no
+  console window appears. Debug builds keep the console, where `eprintln!` shows the log.
+- **Returning data instead of acting:** `perform` gives back `Outcome::Open(folder)` and the GUI
+  starts Explorer. The logic then has no process to start and tests stay simple, as with a
+  C# method that returns a command object for the caller to run.
+
 ## Numeric casts with `as` (M1)
 
 `as` between numeric types never panics. Float to integer **saturates**: `-5.0 as u32` is
