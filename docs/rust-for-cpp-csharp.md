@@ -559,6 +559,41 @@ channels of a surround frame.
   works: `std::find_if` over `std::views::iota` in C++, `Enumerable.Range(1, 8).FirstOrDefault(...)`
   in C#.
 
+## A machine behind a trait, `impl Trait` arguments, struct update (M5 step 2)
+
+- **`fn observe(system: &impl System, ..)`** is a generic function written short: the compiler makes
+  one copy per concrete type (`FakeSystem` in tests, the real one later), like a C++ template
+  constrained by a concept, with no virtual call. M4 used `Arc<dyn DeviceSource>` (a runtime
+  interface, one copy of the code) because the object lived in a struct for a long time; here the
+  machine is only passed down for one call, so `impl` is the lighter choice. `&impl System` reads
+  only (a `const&`), `&mut impl System` may also write; the compiler guarantees that nobody reads
+  the fake while a write is going on. In C# it would be a generic method `Observe<T>(T s) where
+  T : ISystem`.
+- **`Option` for "this value may not be there":** `SlotValues { clsid: Option<String>, .. }` says
+  "no class ID in the slot" without a magic empty string or a `null`. The same type describes what
+  Windows holds now, what we want and the original we saved, so `write_slot` with a `None` removes a
+  value. Helpers: `is_some_and(|x| ..)` (true only if there is a value and it passes),
+  `then_some(x)` (turns a `bool` into `Some(x)` or `None`), `unwrap_or_default()` (the type's
+  default, here an empty `SlotValues`, without a panic).
+- **`#[derive(Default)]` and `..Default::default()`:** a struct whose fields all have defaults gets
+  a default for free, and `AddOptions { replace: true, ..AddOptions::default() }` means "this
+  one field, the rest as usual" (C# object initialisers have nothing like it; C++ designated
+  initialisers come closest).
+- **`thiserror`, again, with `#[from]` and `#[error(transparent)]`:** `AddError::System(#[from]
+  SystemError)` lets `?` turn a `SystemError` into an `AddError` by itself, and `transparent`
+  shows the inner message unchanged. The result is a closed list of failures the CLI can `match`
+  on, instead of exception types that are discovered when they are thrown.
+- **Borrowing two fields of `self` at once:** in `Plan::limit` the loop holds `&mut self.devices`
+  while `self.actions.retain(..)` runs. Rust allows it because the two fields are separate
+  places; it would refuse the same thing through two method calls on `self`. That is why
+  `limit` works on the fields directly.
+- **`matches!(a, Action::SetSlot { id, .. } if *id == report.id)`** is a `match` that only
+  answers true or false, with a guard (`if`): `std::holds_alternative` plus a check on the content
+  in C++, an `is` pattern with `when` in C#.
+- **`#![cfg_attr(test, allow(clippy::unwrap_used))]`** turns a lint off only while compiling the
+  tests; the workspace asks for no `unwrap` in real code (D-03), but a test that panics is how it
+  fails, so there it is fine.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

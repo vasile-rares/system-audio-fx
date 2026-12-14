@@ -1283,6 +1283,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "sfx-install-service"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sfx-ipc",
+ "thiserror",
+]
+
+[[package]]
 name = "sfx-ipc"
 version = "0.1.0"
 dependencies = [

@@ -907,6 +907,100 @@ file gave `config.json` back in under 2 s and the second reset said "no config f
 `set pre.gain_db -12` on the monitor glided without a click (heard by the owner) and left the
 HyperX alone; the menu had a submenu per endpoint. No decision changed.
 
+### D-63 · M5 scope: library + service + admin CLI; devices from `install.json`; slot by rule
+Decided with `/grilling` (17 questions, all recommended options chosen). M5 delivers one crate,
+`sfx-install-service`: a library (planner, `Registry` trait, backup, `install.json`) and one
+`.exe` with subcommands (`run` = the service entry, `install`, `uninstall`, `update <dll>`,
+`device add|remove|list|repair`, `status`, `simulate-driver-update`). It rewrites the `.ps1` scripts in
+Rust (D-19); the MSI installer stays in R. The owner picks devices with the elevated CLI
+(`device add <guid>`), which writes `ProgramData\system-audio-fx\install.json` (admin-writable
+only); the tray has no path to HKLM, and M6 will launch the same CLI with a UAC prompt. Slot
+chosen at `device add`: EFX if empty, else the first free of MFX, SFX (D-34: it depends on the
+device), `--slot` overrides it, and the choice is stored. A foreign APO is never replaced without
+`--replace`; a repair repeats the stored choice. Rejected: a pipe from the tray to the service
+that edits HKLM (a standard user could register an APO in `audiodg`), every device automatically
+(Dolby/Realtek devices, no opt-out), always EFX (does not run on the laptop endpoint), trying slots
+at run time (needs playing sound and several audio restarts), only a service with the scripts kept
+(two copies of the same logic), an installer inside M5 (belongs to R).
+
+### D-64 · M5: detect with registry notifications, repair without surprises, tell the tray by a file
+The service watches `MMDevices\Audio\Render` (subtree) with `RegNotifyChangeKeyValue`, debounces
+about 2 s, ignores its own writes, and does a full check every 5 minutes (DLL, COM and APO keys,
+the slot values of every device in `install.json`). It repairs every GUID of `install.json` that
+still exists in the registry, even if the device is unplugged; a vanished GUID is `missing` (no
+matching by name, two identical headsets could get mixed up). At most 3 repairs in 10 minutes
+per device, then `conflict` (retry once an hour or `device repair`), so a driver or installer
+that keeps rewriting the slot cannot start a loop. After a repair the service first tries
+without restarting `audiosrv`; only if the step-1 spike shows that `audiodg` does not pick the
+value up live, it restarts when no audio session is active and the tray says so. "Audio
+enhancements" off is detected and shown (`enhancements_off`), never changed: balloon and a menu
+item "Open sound settings" (`ms-settings:`). The service (session 0, cannot show anything) writes
+`state\install-status.json` atomically (per device: ok, repaired at, missing, conflict,
+enhancements_off, plus an event counter); the tray reads it in its once-a-second loop and gives a
+balloon on change. Rejected: polling every 30 s (slow and wasteful), `IMMNotificationClient`
+(COM in a service, does not cover a missing DLL), a read-only second pipe (more async code), the
+Windows Event Log (hard for the tray to read), restarting audio after every repair (can cut a
+film or a game), fixing `Disable_SysFx` automatically (undoes the user's choice).
+
+### D-65 · M5: structure, backup, DLL source and migration
+A pure `plan(wanted, observed) -> actions` tested with a fake `Registry` (like `Runner` and
+`apprules`); the Windows layer is thin and holds the `unsafe`; no `tokio`: a main thread, a stop
+event and the registry event. Start type Automatic, restart on failure, log in
+`logs\install-service.log`. Fact found: an endpoint's `FxProperties` is owned by SYSTEM and
+`Administrators` have `SetValue`, so SYSTEM needs no ACL change. Backup per device: the original
+slot values go into `install.json` and a `reg export` into `backup\`; `device remove` restores
+them, `uninstall` removes the service, the DLL, the COM/APO keys and every device; the service
+never deletes anything on its own. DLL: `install` keeps a source copy in
+`Program Files\system-audio-fx\bin\` (mirrored to System32 only if the spike says it must be
+there); the service checks presence and hash and restores from the source copy; a new DLL goes in
+only with `update <path>`, which stops audio once, announced. The D-25..D-34 spike has the DLL in
+System32; Program Files was only tried before the VERSIONINFO, so step 1 tests it again.
+Migration: `unregister-apo.ps1` on each endpoint, then `device add`; no importer of old backups;
+the scripts are deleted after the real test (git keeps them), `trace-apo.ps1` may stay as a
+debug tool. Rejected: a service on `tokio` (a runtime for a few checks a minute), PowerShell
+launched by the service (nothing to test, against D-19), two crates (`install` and `service`)
+sharing a core, re-saving the "original" at each repair (could record what a driver put over
+ours), automatic DLL updates (an unrequested audio restart).
+
+### D-66 · M5 step 1 (spike on the desktop): Program Files works; "Audio enhancements" is `FxProperties ,5`
+Three facts, all read on the desktop (HyperX Cloud 2 and VG248, EFX). (1) **The DLL loads from
+`C:\Program Files\system-audio-fx\`**: `apo.log` shows `LockForProcess: ok` and 98961 / 280623 blocks
+with that DLL only (none in System32), so the VERSIONINFO was the missing piece of D-25 and
+System32 is not needed; the mirror in System32 of D-65 is dropped. (2) **An editing of the slot value does not
+reach a running graph:** with the value removed for 10 s and written back, `audiodg` logged no
+`UnlockForProcess` and no new `LockForProcess`; only a restart of `audiosrv` unlocked the old
+instance and a new `audiodg` locked it again. Not yet known: whether a value written while no
+graph is open (after a real driver update, which rebuilds the graph) is taken at the next
+stream without a restart; the answer decides how often the service must restart audio (D-64),
+and is measured in steps 3 and 6. (3) **"Audio enhancements" off** adds the DWORD `1` to the
+endpoint's `FxProperties` as `{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5` (it was absent before);
+turning it on again **deletes** the value. So the service reads: present and non-zero = off. Seen
+on the HyperX; the other values that differed between the two snapshots
+(`Properties {1e94c58f-...},2`, a few bytes) changed on both endpoints and are not related.
+Method: a temporary script and read-only snapshots of the registry (not kept in the repo).
+
+### D-67 · M5 step 2: the library, with one `System` trait instead of a `Registry` trait
+`sfx-install-service` has `slot`, `config`, `system`, `plan`, `device`, `limiter` and `fake` (45
+tests, all without Windows). **One trait, `System`,** holds every read and write on the machine
+(endpoint exists, read and write one slot, "enhancements off", the two class registrations, the
+DLL) instead of D-65's `Registry` trait: the DLL and the classes need the same fake. A slot is a
+`SlotValues { clsid, modes }` with `None` for a missing value, used for what is there, what we
+want and the saved original, so one `write_slot` covers register, repair, restore and clear.
+`observe` makes an `Observed` (a read error on one device marks only that device; one on the
+DLL or the classes fails the whole look), `plan` is a pure function over it, `Plan::limit` asks
+the `RepairLimiter` (keys: each device GUID and `"files"` for the DLL and classes together) and
+`apply` runs the actions in order, files first, without stopping at a failure. The
+limiter's retry is exact: after the hour one attempt is allowed and a second failure inside the
+window is a conflict at once (no three new tries). `add_device` refuses an endpoint that already
+holds our class in any slot (registered by the old scripts: unregister first, D-65); `remove_device`
+restores the original only while the slot still holds our class. `write_atomic` moved from
+`sfx-tray` to `sfx-ipc::files` (the tray re-exports it) and `paths::install_path()` was added.
+Left for step 3 because they need Windows: how `DllState::Different` is decided (hash of the
+installed DLL against the source copy), the `reg export` into `backup\`, and the ACL of
+`install.json` (admin-writable only, D-63). Rejected: two traits (`Registry` and `Files`)
+that every fake would implement together; a limiter that clears its history after the hour (three
+free tries every hour against a driver that undoes each one).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

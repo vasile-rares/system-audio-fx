@@ -1,0 +1,29 @@
+//! Registers the APO on chosen devices and repairs it after driver updates (M5, D-63..D-65).
+//!
+//! Everything here is safe code that never touches Windows; the machine is reached through the
+//! `System` trait.
+//!
+//! - `slot`: the three effect slots and the values our registration writes.
+//! - `config`: `install.json`, the managed devices and the originals to put back.
+//! - `system`: the `System` trait and `observe`, a picture of the machine.
+//! - `plan`: `plan`, `Plan::limit` and `apply`: what to repair, and doing it.
+//! - `device`: `add_device` and `remove_device`.
+//! - `limiter`: at most 3 repairs in 10 minutes per device, then a conflict.
+//! - `fake`: an in-memory `System` for tests.
+
+#![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod config;
+pub mod device;
+pub mod fake;
+pub mod limiter;
+pub mod plan;
+pub mod slot;
+pub mod system;
+
+pub use config::{ConfigError, Device, InstallConfig};
+pub use device::{AddError, AddOptions, RemoveError, add_device, remove_device};
+pub use limiter::RepairLimiter;
+pub use plan::{Action, DeviceReport, FilesState, Outcome, Plan, Registration, apply, plan};
+pub use slot::{Slot, SlotValues};
+pub use system::{ClassState, DeviceObserved, DllState, Observed, System, SystemError, observe};

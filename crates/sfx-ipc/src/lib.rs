@@ -7,10 +7,12 @@
 //! - `protocol`: the JSON lines spoken on the pipe `\\.\pipe\system-audio-fx` (D-48, D-55).
 //! - `client`: a blocking pipe client, used by `sfx-ctl` and by the tests.
 //! - `paths`: where the files and the pipe live.
+//! - `files`: atomic file writes, shared by the tray and the install service.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod client;
+pub mod files;
 pub mod layout;
 mod mapping;
 pub mod paths;

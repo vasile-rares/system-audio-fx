@@ -65,6 +65,11 @@ pub fn tray_path() -> PathBuf {
     root().join("tray.json")
 }
 
+/// `%ProgramData%\system-audio-fx\install.json`: the devices the install service manages (D-63).
+pub fn install_path() -> PathBuf {
+    root().join("install.json")
+}
+
 /// `run\<endpoint>.bin`.
 pub fn live_path(endpoint: &str) -> PathBuf {
     run_dir().join(format!("{endpoint}.bin"))
@@ -81,6 +86,7 @@ mod tests {
         assert!(run_dir().ends_with(r"system-audio-fx\run"));
         assert!(presets_dir().ends_with(r"system-audio-fx\presets"));
         assert!(tray_path().ends_with(r"system-audio-fx\tray.json"));
+        assert!(install_path().ends_with(r"system-audio-fx\install.json"));
     }
 
     #[test]

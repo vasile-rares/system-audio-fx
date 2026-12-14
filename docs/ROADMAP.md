@@ -18,7 +18,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
 | M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
 | M4 | Tray service and IPC | done on the desktop (D-45..D-62); laptop not retested |
-| M5 | Install service | |
+| M5 | Install service | in progress: steps 1-2 done (D-66, D-67) |
 | M6 | Interface | |
 | M7 | Next effects | |
 | M8 | External plugins (CLAP, VST3) | |
@@ -99,6 +99,12 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   `audiodg` on the desktop and it works (D-53). Step 1b is written and tested too (D-54): live values
   move the sound with a glide, a structural one swaps the graph, levels go to the shared memory;
   run in `audiodg` on the desktop: it works (0.449 % of one core for 3 bands, no trips, nothing leaked). Step 2 is written and tested (D-55..D-57): `sfx-ipc` has the protocol and a blocking client, `sfx-tray` a pipe server (`tokio`, current user only) with `status`, `params`, `set`, `clear`, and `sfx-ctl` is the command-line client; `poke` is gone. Run on the desktop in `audiodg`: `sfx-ctl status`, `params`, `set` and `clear` work through `sfx-tray` (D-57). Step 3a is written, tested and run on the desktop (D-58): presets, `preset apply` and `save` in the tray and in `sfx-ctl`, the bundled presets, `Config::to_json` and `with_values`; the run showed a 300 ms jump back to the old file's value after `save`, fixed in the APO (the file is read when a new generation arrives). Step 3b is done and seen on the desktop (D-59): the icon (`assets/tray.ico`, a placeholder), the menu (presets with the current one checked, open folder, start with Windows, exit), a mutex for one instance, the autostart value in `HKCU\...\Run`, `logs\tray.log`, and `sfx-tray` as a GUI program in release. Step 4 is done and run on the desktop (D-60): the APO learns its endpoint ID at `Initialize` (spike of D-49: `PKEY_AudioEndpoint_GUID`), reads `config\<guid>.json` with `config.json` as the default and switches live when the file appears or goes, `run\<guid>.bin` is its shared file; the tray finds the managed endpoints in the registry, every command works on one (the named one, the Windows default, the only one), `sfx-ctl` has `--device`, `device list` and `device reset`, `tray.json` has rules per device applied at start, and the menu gets a submenu per endpoint from two on. The submenu and two endpoints at once are covered by tests only. Step 5 is done and run on the desktop (D-61; only Active sessions count, after Discord kept an Inactive one open): `sessions` reads the WASAPI sessions of an endpoint, `apprules` decides when a rule begins, switches and ends (about 3 s after the program is gone), the tray looks once a second, and the end puts back what the endpoint had before, unless its file was changed meanwhile. Step 6 is done and run on the desktop (D-62): global shortcuts from `tray.json` (`global-hotkey`) apply a preset or the next/previous one, with a balloon for the result and for errors. Step 7, the real test with HyperX Cloud 2 and the VG248 monitor registered together, passed: both endpoints ran at once, each with its own shared memory and config file; a rule for Discord applied on the monitor, where Discord had its session, and not on the HyperX; a shortcut with a `device` changed only the monitor; `device reset` on an existing file gave `config.json` back in under 2 s; a slider moved with `sfx-ctl set` glided without a click, and the menu showed a submenu per endpoint. M4 is done. Next: M5 (install service). The assumptions of D-46 and D-49 are both confirmed.
+- **M5 in progress:** decided with `/grilling` (D-63..D-65), steps listed under M5 below. Step 1
+  (spike on the desktop) is done (D-66): the DLL loads from `Program Files`, a slot value edited
+  under a running graph changes nothing until `audiosrv` restarts, "Audio enhancements" off is
+  `FxProperties {1da5d803-...},5` = 1. Step 2 is done (D-67): the library `sfx-install-service`
+  (`install.json`, `observe`, `plan`, `add_device` / `remove_device`, the repair limiter) with a
+  fake machine, 45 tests, no Windows code. Next: step 3, the real `System` and the CLI.
 - **Open questions:** the UI framework and the licence are decided later (the config format is
   decided, D-35).
 - **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
@@ -241,6 +247,28 @@ pipe server, error types (`thiserror` / `anyhow`), `Win32` message loop next to 
 - Detect "Audio enhancements" turned off and guide the user.
 
 **Done when:** a simulated driver update (removing the registration) is repaired automatically.
+
+Decided with `/grilling` (D-63..D-65). One crate: a library plus one `.exe` with subcommands that
+replaces the `.ps1` scripts. Steps, each building and passing the checks:
+
+1. **Spike on the desktop** - **done** (D-66): the DLL loads from `Program Files` (no System32);
+   a slot value edited while a graph runs changes nothing until `audiosrv` restarts (whether a
+   value written with no graph open is taken without a restart is measured in steps 3 and 6);
+   "Audio enhancements" off = `FxProperties {1da5d803-...},5` = 1.
+2. **Library** - **done** (D-67): `install.json` (`InstallConfig`, backup of the original slot
+   per device), `observe` and the pure `plan` over the `System` trait with `FakeSystem`,
+   `add_device` / `remove_device`, `Plan::limit` with `RepairLimiter` (3 repairs in 10 minutes,
+   then `conflict`); 45 tests, no Windows code yet.
+3. **Real registry and CLI**: `install`, `uninstall`, `update`, `device add|remove|list|repair`,
+   `status`; test on the desktop (HyperX and VG248), then the scripts are not needed.
+4. **Service**: `windows-service`, `RegNotifyChangeKeyValue` plus a check every 5 minutes, the
+   status file, `simulate-driver-update`.
+5. **Tray**: reads the status file, balloons for repaired / conflict / enhancements off, menu item
+   "Open sound settings".
+6. **Real test**: the simulation, then one real driver update on the desktop; delete the scripts.
+
+**Rust:** Windows services, `unsafe` registry and service FFI behind a safe trait, a pure planner
+tested with a fake, `clap` subcommands, atomic file writes.
 
 ## M6 · Interface
 
