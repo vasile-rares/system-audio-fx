@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M4 step 1b (D-54): live values change the running graph through one ordered queue, and the engine publishes its levels. Steps 1a and 1b were checked in `audiodg` on the desktop (D-53, D-54). Everything below marked "exists" is in `crates/`.
+Last updated: M4 done (step 7): the tray runs with two registered endpoints at once, each with its own config and shared memory; rules per device and per application and global shortcuts work on both (D-60..D-62). Everything checked in `audiodg` on the desktop. Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -30,7 +30,7 @@ Four processes, each with one job (design principle 4):
 | Component | Job | Runs as | Status |
 |-----------|-----|---------|--------|
 | APO engine | processes audio through the effect graph | DLL in `audiodg.exe`, LocalService | loads, runs and reloads its config file in `audiodg` (M3, M4 steps 1-4): `config\<endpoint-id>.json`, else `config.json` (D-60) |
-| Tray service | presets, rules, hotkeys, plugins, AI, MCP | user process | M4 steps 2-4: icon and menu (presets, a submenu per endpoint when there are two or more, open folder, autostart, exit), the pipe server (`status`, `params`, `set`, `clear`, `presets`, `preset_apply`, `save`, `devices`, `device_reset`, each on one endpoint), rules per device applied at start, one instance; rules per application and hotkeys planned (steps 5-6) |
+| Tray service | presets, rules, hotkeys, plugins, AI, MCP | user process | M4 steps 2-7: icon and menu (presets, a submenu per endpoint when there are two or more, open folder, autostart, exit), the pipe server (`status`, `params`, `set`, `clear`, `presets`, `preset_apply`, `save`, `devices`, `device_reset`, each on one endpoint), rules per device applied at start, rules per application (WASAPI sessions, once a second), global shortcuts with balloons, one instance |
 | Install service | registers and repairs the APO | Windows service, SYSTEM | planned (M5) |
 | Interface | chain editor, EQ curve, spectrum, meters | separate user process | planned (M6) |
 
@@ -76,7 +76,7 @@ Rules that keep the structure honest:
   JSON `version` 1, D-35). The tray service writes it, the engine reads it. If the service dies,
   audio keeps the last config. An invalid file is rejected whole and the last good graph stays.
 - **Live parameters and meters:** shared memory, lock-free. The UI never talks to the engine
-  directly: UI → tray service (named pipe) → shared memory → engine. *(planned, M4, D-46..D-48)*
+  directly: UI → tray service (named pipe) → shared memory → engine. *(exists, M4, D-46..D-48)*
   One memory-mapped file per endpoint; the tray writes overlay values, a control thread in the
   APO polls them every 10 ms and sends precomputed coefficients to the audio thread through a
   the same lock-free queue as the graphs, in order (D-54); a structural change makes a full graph swap instead. The tray saves the

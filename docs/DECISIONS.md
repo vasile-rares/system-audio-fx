@@ -839,8 +839,8 @@ device list`, `status` (name, meters), `params` and `set` (live value in `status
 `clear` all worked on the endpoint; after a restart of the tray the rule applied `Bass boost` to
 the endpoint without a file (`rule: preset "Bass boost" applied to HyperX Cloud 2`) and `tray.json`
 kept the rule when the tray rewrote it. Not run: the submenu (one endpoint only; covered by tests),
-two endpoints at once and `device reset` on an existing file (covered by tests; step 7 does the
-real one).
+two endpoints at once and `device reset` on an existing file (covered by tests; run for real in
+step 7, see D-62).
 
 ### D-61 · M4 step 5: rules per application, the return restores what was there (refines D-51)
 
@@ -870,8 +870,8 @@ Cost: in a game, a silence longer than 3 s ends the rule and it begins again whe
 applied one second after the tray started while Discord was Active and, on a later call, at the
 first sound; it ended about 3-4 s after leaving the call and the old file (Bass boost) was back,
 `rule_base` gone; a tray started with a rule left in `tray.json` and the program silent ended it
-after about 5 s. Not run: two endpoints at once and two rules fighting for one endpoint (tests only;
-step 7).
+after about 5 s. Two endpoints at once were run in step 7 (see D-62); two rules fighting for one
+endpoint are covered by tests only.
 
 ### D-62 · M4 step 6: global shortcuts from `tray.json`, balloons through `Shell_NotifyIconW`
 
@@ -898,7 +898,14 @@ preset, going round, and the APO loaded it within 10 ms; a balloon appeared for 
 Found in the run: `device list` still said `rule: Vocal` after a preset chosen by hand during the
 rule, because the `rule_base` lives until the rule ends; it now shows the rule only while the file
 still holds what the rule wrote (D-61). Not run: keys taken by another program and the balloon for
-an error (tests and the log only), a shortcut with a `device` (tests only; step 7).
+an error (tests and the log only).
+**Step 7 (HyperX Cloud 2 and VG248 registered together, M4's last step):** both endpoints ran at once
+with their own `run\<guid>.bin` and config; Discord's rule applied on the monitor, where it had its
+session, and the stale rule left on the HyperX ended with "changed meanwhile, left as it is"; a
+shortcut with a `device` changed only the monitor (`Bass boost on VG248`); `device reset` on its
+file gave `config.json` back in under 2 s and the second reset said "no config file of its own"; a
+`set pre.gain_db -12` on the monitor glided without a click (heard by the owner) and left the
+HyperX alone; the menu had a submenu per endpoint. No decision changed.
 
 ## Open
 
