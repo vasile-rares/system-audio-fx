@@ -522,6 +522,25 @@ channels of a surround frame.
 - `#![allow(clippy::unwrap_used)]` at the top of the file switches a lint off for that file
   only; here because a benchmark may `unwrap`, the audio thread may not.
 
+## A clock you pass in, `Mutex<Option<T>>`, `is_none_or` (M4 step 5)
+
+- **The clock is an argument.** `Machine::tick(now: Instant, ...)` never calls `Instant::now()`;
+  the tests pass `t0 + RETURN_DELAY` and the 3 s are not waited for. In C++ it is a `Clock&` you
+  inject, in C# an `ITimeProvider` or `TimeProvider`; in Rust a plain parameter is often enough.
+  `Instant` is a monotonic point, `Duration` the difference, and `instant + duration` works.
+- **`Mutex<Option<Machine>>`** is a value built at the first use: `guard.get_or_insert_with(||
+  Machine::resume(...))` fills the `None` once and gives a `&mut` to what is inside. The lock is
+  needed because `App::tick` takes `&self` (the same `App` is shared); in C++ it is a
+  `std::mutex` next to a `std::optional`, in C# a `lock` around a nullable field. The guard
+  unlocks when it goes out of scope, so there is no `unlock()` to forget.
+- **`Option::is_none_or(|x| ...)`** says "no value, or the value passes the test": a rule with
+  no `device` applies everywhere, one with a `device` only there. C# would write
+  `device is null || Matches(device)`.
+- **Borrow checker, one more time:** looping over `wanted.keys().chain(self.live.keys())` kept
+  `self.live` borrowed while the body changed it. The fix is to copy the keys first
+  (`.cloned().collect()` into a `BTreeSet<String>`): in C++ it is the "iterator invalidated by
+  insert" bug, which Rust refuses to compile instead of crashing.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

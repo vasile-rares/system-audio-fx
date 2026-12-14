@@ -4,6 +4,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod app;
+pub mod apprules;
 pub mod autostart;
 pub mod devices;
 pub mod files;
@@ -15,4 +16,5 @@ pub mod presets;
 pub mod security;
 pub mod server;
 pub mod service;
+pub mod sessions;
 pub mod state;

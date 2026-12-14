@@ -17,6 +17,7 @@ use sfx_tray::instance::{SingleInstance, TRAY_MUTEX};
 use sfx_tray::presets::PresetStore;
 use sfx_tray::server::ServerHandle;
 use sfx_tray::service::{Locations, Service};
+use sfx_tray::sessions::SystemSessions;
 use sfx_tray::{gui, log};
 
 fn main() -> ExitCode {
@@ -60,7 +61,8 @@ fn run() -> anyhow::Result<()> {
         locations,
         Autostart::system(),
         std::env::current_exe().context("cannot find the program's own path")?,
-    );
+    )
+    .with_sessions(Arc::new(SystemSessions));
     let shown = gui::run(&app);
     server.stop();
     log::info("the tray stopped");

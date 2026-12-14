@@ -21,6 +21,8 @@ use crate::menu::{
 
 /// How often the presets folder is looked at (D-59).
 const REFRESH: Duration = Duration::from_secs(2);
+/// How often the audio sessions are looked at for application rules (D-61).
+const LOOK: Duration = Duration::from_secs(1);
 /// How long the loop sleeps when nothing happens; also the longest a click waits.
 const TICK_MS: u32 = 100;
 /// The resource id of the icon in `tray.rc`.
@@ -47,6 +49,7 @@ pub fn run(app: &App) -> Result<(), String> {
     log::info("the tray icon is shown");
 
     let mut last_refresh = Instant::now();
+    let mut last_look = Instant::now();
     loop {
         if !pump_messages() {
             return Ok(());
@@ -67,6 +70,14 @@ pub fn run(app: &App) -> Result<(), String> {
                 Err(why) => log::error(&format!("{action:?} failed: {why}")),
             }
             changed = true;
+        }
+        if last_look.elapsed() >= LOOK {
+            last_look = Instant::now();
+            let lines = app.tick(last_look);
+            changed |= !lines.is_empty();
+            for line in lines {
+                log::info(&line);
+            }
         }
         if changed || last_refresh.elapsed() >= REFRESH {
             last_refresh = Instant::now();

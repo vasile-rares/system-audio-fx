@@ -184,10 +184,11 @@ fn render_devices(list: &DevicesResult) -> String {
     let mut text = String::new();
     for device in &list.devices {
         let mark = if device.is_default { '*' } else { ' ' };
-        let config = match (device.own_config, &device.preset) {
-            (true, Some(preset)) => format!("own config, preset {preset}"),
-            (true, None) => "own config".to_string(),
-            (false, _) => "follows config.json".to_string(),
+        let config = match (device.own_config, &device.rule, &device.preset) {
+            (true, Some(rule), _) => format!("own config, rule: {rule}"),
+            (true, None, Some(preset)) => format!("own config, preset {preset}"),
+            (true, None, None) => "own config".to_string(),
+            (false, ..) => "follows config.json".to_string(),
         };
         let _ = writeln!(text, "{mark} {}  {}  [{config}]", device.id, device.name);
     }
@@ -406,6 +407,7 @@ mod tests {
                     is_default: true,
                     own_config: true,
                     preset: Some("Loud".into()),
+                    rule: None,
                 },
                 DeviceEntry {
                     id: "bbbb".into(),
@@ -413,19 +415,21 @@ mod tests {
                     is_default: false,
                     own_config: false,
                     preset: None,
+                    rule: None,
                 },
                 DeviceEntry {
                     id: "cccc".into(),
                     name: "Speakers".into(),
                     is_default: false,
                     own_config: true,
-                    preset: None,
+                    preset: Some("Game".into()),
+                    rule: Some("Game".into()),
                 },
             ],
         });
         assert_eq!(
             text,
-            "* aaaa  HyperX  [own config, preset Loud]\n  bbbb  VG248  [follows config.json]\n  cccc  Speakers  [own config]\n"
+            "* aaaa  HyperX  [own config, preset Loud]\n  bbbb  VG248  [follows config.json]\n  cccc  Speakers  [own config, rule: Game]\n"
         );
         assert!(render_devices(&DevicesResult { devices: vec![] }).starts_with("no managed"));
     }

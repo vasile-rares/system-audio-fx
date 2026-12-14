@@ -219,6 +219,9 @@ pub struct DeviceEntry {
     /// The preset the last `preset_apply` put in its file, while the file still means it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,
+    /// The preset an application rule has put on this endpoint right now (D-61).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -440,9 +443,11 @@ mod tests {
             is_default: true,
             own_config: false,
             preset: None,
+            rule: None,
         };
         let value = serde_json::to_value(&device).unwrap();
         assert!(value.get("preset").is_none());
+        assert!(value.get("rule").is_none());
         assert_eq!(value["is_default"], true);
         let text = serde_json::to_string(&device).unwrap();
         assert_eq!(serde_json::from_str::<DeviceEntry>(&text).unwrap(), device);

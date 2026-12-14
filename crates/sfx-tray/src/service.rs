@@ -32,7 +32,7 @@ use sfx_ipc::{IpcError, SharedFile};
 use crate::devices::{Device, DeviceSource, NoDevices};
 use crate::files::write_atomic;
 use crate::presets::{PresetError, PresetStore};
-use crate::state::TrayState;
+use crate::state::{Rule, RuleBase, TrayState};
 
 /// How long to watch a heartbeat before calling it frozen. The engine's control thread ticks
 /// about every 15 ms, so this sees two or three beats from a live one.
@@ -198,9 +198,16 @@ impl Service {
         state
             .rules
             .iter()
+            .filter(|rule| rule.app.is_none())
             .map(|rule| {
-                let Some(id) = normalize_endpoint_id(&rule.device) else {
-                    return format!("rule for {:?}: not an endpoint GUID", rule.device);
+                let Some(device) = rule.device.as_deref() else {
+                    return format!(
+                        "rule {:?}: names neither a device nor an app; ignored",
+                        rule.preset
+                    );
+                };
+                let Some(id) = normalize_endpoint_id(device) else {
+                    return format!("rule for {device:?}: not an endpoint GUID");
                 };
                 let Some(device) = managed.iter().find(|device| device.id == id) else {
                     return format!("rule for {id}: not managed here or not plugged in; skipped");
@@ -220,6 +227,123 @@ impl Service {
                 }
             })
             .collect()
+    }
+
+    /// The rules that name an application (D-61), as `tray.json` has them now.
+    pub fn app_rules(&self) -> Vec<Rule> {
+        let mut rules = TrayState::load(&self.locations.tray).rules;
+        rules.retain(|rule| rule.app.is_some());
+        rules
+    }
+
+    /// The managed endpoints that are plugged in, by ID.
+    pub fn managed_ids(&self) -> Vec<String> {
+        self.devices.managed().into_iter().map(|d| d.id).collect()
+    }
+
+    /// The endpoints an application rule is in force on, with the rule's preset: what a tray
+    /// that was restarted in the middle of a game finds in `tray.json`.
+    pub fn resumable(&self) -> Vec<(String, String)> {
+        TrayState::load(&self.locations.tray)
+            .devices
+            .into_iter()
+            .filter_map(|(id, device)| Some((id, device.rule_base?.preset)))
+            .collect()
+    }
+
+    fn label(&self, endpoint: &str) -> String {
+        match self
+            .devices
+            .managed()
+            .into_iter()
+            .find(|d| d.id == endpoint)
+        {
+            Some(device) => format!("{} ({endpoint})", device.name),
+            None => endpoint.to_string(),
+        }
+    }
+
+    /// An application rule begins (or another one takes over) on the endpoint: writes the preset
+    /// into its own config file. What was there before is saved in `tray.json` first, and kept
+    /// as it is when a rule was already in force. One line for the log.
+    pub fn begin_rule(&self, endpoint: &str, preset: &str) -> String {
+        let label = self.label(endpoint);
+        let (text, _) = match self.presets.read(preset) {
+            Ok(read) => read,
+            Err(error) => {
+                let (code, message) = preset_failure(error);
+                return format!(
+                    "rule for {label}: preset {preset:?} not applied: {code}: {message}"
+                );
+            }
+        };
+        let path = self.locations.config_of(endpoint);
+        let mut state = TrayState::load(&self.locations.tray);
+        let device = state.devices.entry(endpoint.to_string()).or_default();
+        let base = match device.rule_base.take() {
+            Some(old) => RuleBase {
+                written: text.clone(),
+                preset: preset.to_string(),
+                ..old
+            },
+            None => RuleBase {
+                before: fs::read_to_string(&path).ok(),
+                before_preset: device.current_preset.clone(),
+                written: text.clone(),
+                preset: preset.to_string(),
+            },
+        };
+        device.rule_base = Some(base);
+        device.current_preset = Some(preset.to_string());
+        if let Err(error) = state.save(&self.locations.tray) {
+            return format!("rule for {label}: cannot save tray.json, not applied: {error}");
+        }
+        if let Err(error) = write_atomic(&path, &text) {
+            return format!("rule for {label}: cannot write the config: {error}");
+        }
+        self.clear_file(endpoint);
+        format!("rule: preset {preset:?} applied to {label} while its application plays")
+    }
+
+    /// The application has been gone long enough: puts back what the endpoint had before the
+    /// rule, unless its file was changed meanwhile (that choice stays). One line for the log.
+    pub fn end_rule(&self, endpoint: &str) -> String {
+        let label = self.label(endpoint);
+        let mut state = TrayState::load(&self.locations.tray);
+        let Some(device) = state.devices.get_mut(endpoint) else {
+            return format!("rule for {label}: ended, nothing to put back");
+        };
+        let Some(base) = device.rule_base.take() else {
+            return format!("rule for {label}: ended, nothing to put back");
+        };
+        let path = self.locations.config_of(endpoint);
+        let untouched = fs::read_to_string(&path).is_ok_and(|now| now == base.written);
+        let outcome = if !untouched {
+            format!("rule for {label}: ended; its config was changed meanwhile, left as it is")
+        } else {
+            let put_back = match &base.before {
+                Some(text) => write_atomic(&path, text),
+                None => match fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                    _ => Ok(()),
+                },
+            };
+            match put_back {
+                Ok(()) => {
+                    match &base.before_preset {
+                        Some(name) => device.current_preset = Some(name.clone()),
+                        None => device.current_preset = None,
+                    }
+                    format!("rule for {label}: ended; the config from before is back")
+                }
+                Err(error) => {
+                    format!("rule for {label}: ended; cannot put the config back: {error}")
+                }
+            }
+        };
+        let _ = state.save(&self.locations.tray);
+        self.clear_file(endpoint);
+        outcome
     }
 
     /// The endpoint a request is about (see the module comment).
@@ -311,6 +435,7 @@ impl Service {
             .into_iter()
             .map(|device| {
                 let own_config = self.locations.config_of(&device.id).is_file();
+                let rule = state.rule_base(&device.id).map(|base| base.preset.clone());
                 let preset = own_config
                     .then(|| self.current_preset(&Target::from(device.clone()), &state))
                     .flatten();
@@ -320,6 +445,7 @@ impl Service {
                     name: device.name,
                     own_config,
                     preset,
+                    rule,
                 }
             })
             .collect();
@@ -348,6 +474,7 @@ impl Service {
         };
         let mut state = TrayState::load(&self.locations.tray);
         state.forget_preset(&target.id);
+        state.forget_rule(&target.id);
         let _ = state.save(&self.locations.tray);
         self.clear_file(&target.id);
         Ok(DeviceResetResult {
@@ -1517,6 +1644,7 @@ mod tests {
                     is_default: false,
                     own_config: true,
                     preset: Some("Loud".into()),
+                    rule: None,
                 },
                 DeviceEntry {
                     id: MONITOR.into(),
@@ -1524,6 +1652,7 @@ mod tests {
                     is_default: true,
                     own_config: false,
                     preset: None,
+                    rule: None,
                 },
             ]
         );
@@ -1614,7 +1743,8 @@ mod tests {
             rules: rules
                 .iter()
                 .map(|(device, preset)| crate::state::Rule {
-                    device: (*device).into(),
+                    device: Some((*device).into()),
+                    app: None,
                     preset: (*preset).into(),
                     name: None,
                 })
@@ -1690,6 +1820,153 @@ mod tests {
         assert!(lines[1].contains("not an endpoint GUID"), "{lines:?}");
         assert!(lines[2].contains("preset_not_found"), "{lines:?}");
         assert!(lines[3].contains("not managed"), "{lines:?}");
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+    }
+
+    // --- rules per application (D-61) ---
+
+    fn rule_base_of(fixture: &Fixture, id: &str) -> Option<crate::state::RuleBase> {
+        TrayState::load(&fixture.locations.tray)
+            .rule_base(id)
+            .cloned()
+    }
+
+    #[test]
+    fn a_rule_that_begins_on_an_endpoint_without_a_file_makes_one_and_the_end_removes_it() {
+        let fixture = Fixture::new("b-none")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        let line = fixture.service.begin_rule(HYPERX, "Loud");
+        assert!(line.contains("applied"), "{line}");
+        assert_eq!(fixture.text_of(HYPERX), LOUD);
+        let base = rule_base_of(&fixture, HYPERX).unwrap();
+        assert_eq!(base.before, None);
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert_eq!(list.devices[0].rule.as_deref(), Some("Loud"));
+        assert_eq!(list.devices[1].rule, None);
+
+        let line = fixture.service.end_rule(HYPERX);
+        assert!(line.contains("back"), "{line}");
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+        assert!(rule_base_of(&fixture, HYPERX).is_none());
+    }
+
+    #[test]
+    fn the_end_puts_back_the_text_that_was_there_and_the_preset_that_counted() {
+        let fixture = Fixture::new("b-back")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_preset("Mine", CONFIG)
+            .with_devices(&TWO, None);
+        let _: PresetApplied = fixture.result_for(HYPERX, "preset_apply", json!({"name": "Mine"}));
+        fixture.service.begin_rule(HYPERX, "Loud");
+        assert_eq!(fixture.text_of(HYPERX), LOUD);
+        fixture.service.end_rule(HYPERX);
+        assert_eq!(fixture.text_of(HYPERX), CONFIG);
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert_eq!(list.devices[0].preset.as_deref(), Some("Mine"));
+        assert_eq!(list.devices[0].rule, None);
+    }
+
+    #[test]
+    fn a_second_rule_keeps_the_first_before_not_the_text_the_first_wrote() {
+        let fixture = Fixture::new("b-switch")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_preset("Quiet", CONFIG)
+            .with_devices(&TWO, None);
+        fs::write(fixture.endpoint_file_of(HYPERX), "original").unwrap();
+        fixture.service.begin_rule(HYPERX, "Loud");
+        fixture.service.begin_rule(HYPERX, "Quiet");
+        assert_eq!(fixture.text_of(HYPERX), CONFIG);
+        fixture.service.end_rule(HYPERX);
+        assert_eq!(fixture.text_of(HYPERX), "original");
+    }
+
+    #[test]
+    fn a_file_changed_during_the_rule_stays_as_it_is() {
+        let fixture = Fixture::new("b-changed")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_preset("Mine", CONFIG)
+            .with_devices(&TWO, None);
+        fixture.service.begin_rule(HYPERX, "Loud");
+        let _: PresetApplied = fixture.result_for(HYPERX, "preset_apply", json!({"name": "Mine"}));
+        let line = fixture.service.end_rule(HYPERX);
+        assert!(line.contains("left as it is"), "{line}");
+        assert_eq!(fixture.text_of(HYPERX), CONFIG);
+        assert!(rule_base_of(&fixture, HYPERX).is_none());
+    }
+
+    #[test]
+    fn a_rule_with_a_missing_preset_changes_nothing() {
+        let fixture = Fixture::new("b-gone")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        let line = fixture.service.begin_rule(HYPERX, "Gone");
+        assert!(line.contains("preset_not_found"), "{line}");
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+        assert!(rule_base_of(&fixture, HYPERX).is_none());
+    }
+
+    #[test]
+    fn what_a_previous_run_left_is_found_again_and_a_reset_forgets_it() {
+        let fixture = Fixture::new("b-resume")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        fixture.service.begin_rule(HYPERX, "Loud");
+        assert_eq!(
+            fixture.service.resumable(),
+            [(HYPERX.to_string(), "Loud".to_string())]
+        );
+        let _: DeviceResetResult = fixture.result_for(HYPERX, "device_reset", Value::Null);
+        assert!(fixture.service.resumable().is_empty());
+        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+    }
+
+    #[test]
+    fn the_end_of_a_rule_nobody_remembers_is_harmless() {
+        let fixture = Fixture::new("b-nothing")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        assert!(
+            fixture
+                .service
+                .end_rule(HYPERX)
+                .contains("nothing to put back")
+        );
+    }
+
+    #[test]
+    fn rules_with_an_app_are_not_start_rules() {
+        let fixture = Fixture::new("b-start")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_devices(&TWO, None);
+        let state = TrayState {
+            rules: vec![
+                crate::state::Rule {
+                    device: None,
+                    app: Some("game.exe".into()),
+                    preset: "Loud".into(),
+                    name: None,
+                },
+                crate::state::Rule {
+                    device: None,
+                    app: None,
+                    preset: "Loud".into(),
+                    name: None,
+                },
+            ],
+            ..TrayState::default()
+        };
+        state.save(&fixture.locations.tray).unwrap();
+        let lines = fixture.service.apply_rules();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("ignored"), "{lines:?}");
+        assert_eq!(fixture.service.app_rules().len(), 1);
         assert!(!fixture.endpoint_file_of(HYPERX).exists());
     }
 

@@ -274,10 +274,10 @@ fn endpoint_from_device_id(device_id: &str) -> Option<String> {
 
 /// Starts COM on this thread for as long as it lives, unless the thread already has it in
 /// another mode (which is fine: the calls still work).
-struct ComScope(bool);
+pub(crate) struct ComScope(bool);
 
 impl ComScope {
-    fn enter() -> Self {
+    pub(crate) fn enter() -> Self {
         // SAFETY: no reserved argument; the result says whether this call must be undone.
         let result = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         Self(result.is_ok())

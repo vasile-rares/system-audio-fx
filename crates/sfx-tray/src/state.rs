@@ -11,6 +11,22 @@ use crate::files::write_atomic;
 
 pub const STATE_VERSION: u32 = 1;
 
+/// What an application rule replaced on an endpoint, kept so that it can be put back, also
+/// after the tray was restarted in the middle of a game (D-61).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuleBase {
+    /// The text of the endpoint's own config file before the rule; `None` when it had none.
+    pub before: Option<String>,
+    /// The preset that counted as current before the rule.
+    #[serde(default)]
+    pub before_preset: Option<String>,
+    /// What the rule wrote. The old file is put back only while the file still holds this: if
+    /// the owner changed it meanwhile, that choice stays.
+    pub written: String,
+    /// The preset the rule applied.
+    pub preset: String,
+}
+
 /// What the tray remembers about one endpoint (`default` stands for the shared files of an
 /// installation with no endpoint registered).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,14 +34,25 @@ pub const STATE_VERSION: u32 = 1;
 pub struct DeviceState {
     /// The last preset applied (it counts as current only while the config still equals it).
     pub current_preset: Option<String>,
+    /// Set while an application rule is in force on this endpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rule_base: Option<RuleBase>,
 }
 
-/// "This endpoint gets this preset": applied when the tray starts, to an endpoint that has no
-/// config file of its own yet (D-60). The owner writes these by hand for now.
+/// "This preset in this case". Written by hand for now. At least one of `device` and `app`:
+/// - only `device` (D-60): applied when the tray starts, to an endpoint that has no config file
+///   of its own yet;
+/// - `app` (D-51, D-61): applied while a program of that name has an audio session on the
+///   endpoint (on that `device` if one is given, else on any managed endpoint where it plays),
+///   and taken back about 3 s after the session ends.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
-    /// The endpoint's GUID, as in `sfx-ctl devices`; braces and capitals are fine.
-    pub device: String,
+    /// The endpoint's GUID, as in `sfx-ctl device list`; braces and capitals are fine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+    /// The program's exe file name, case-insensitive: `valorant.exe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
     pub preset: String,
     /// A reminder for whoever reads the file; the tray does not use it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +107,18 @@ impl TrayState {
             .current_preset = Some(preset.to_string());
     }
 
+    /// The application rule in force on this endpoint, if any.
+    pub fn rule_base(&self, endpoint: &str) -> Option<&RuleBase> {
+        self.devices.get(endpoint)?.rule_base.as_ref()
+    }
+
+    /// Forgets the application rule of this endpoint, without putting anything back.
+    pub fn forget_rule(&mut self, endpoint: &str) {
+        if let Some(device) = self.devices.get_mut(endpoint) {
+            device.rule_base = None;
+        }
+    }
+
     /// Forgets what was remembered about this endpoint's preset.
     pub fn forget_preset(&mut self, endpoint: &str) {
         if let Some(device) = self.devices.get_mut(endpoint) {
@@ -127,9 +166,16 @@ mod tests {
         let mut state = TrayState::default();
         state.set_current_preset("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7", "Bass boost");
         state.rules.push(Rule {
-            device: "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7".into(),
+            device: Some("c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7".into()),
+            app: Some("valorant.exe".into()),
             preset: "Vocal".into(),
             name: Some("HyperX".into()),
+        });
+        state.devices.entry("a".into()).or_default().rule_base = Some(RuleBase {
+            before: Some("{}".into()),
+            before_preset: Some("Flat".into()),
+            written: "{ }".into(),
+            preset: "Vocal".into(),
         });
         state.save(&path).unwrap();
         assert_eq!(TrayState::load(&path), state);
@@ -160,9 +206,28 @@ mod tests {
         let state = TrayState::load(&path);
         assert_eq!(state.rules.len(), 1);
         assert_eq!(state.rules[0].preset, "Flat");
+        assert_eq!(state.rules[0].app, None);
         assert_eq!(state.rules[0].name, None);
         assert!(!fs::read_to_string(&path).unwrap().contains("version"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_may_name_only_an_app() {
+        let rule: Rule =
+            serde_json::from_str(r#"{ "app": "Valorant.exe", "preset": "Flat" }"#).unwrap();
+        assert_eq!(rule.device, None);
+        assert_eq!(rule.app.as_deref(), Some("Valorant.exe"));
+        let text = serde_json::to_string(&rule).unwrap();
+        assert!(!text.contains("device"), "{text}");
+    }
+
+    #[test]
+    fn a_state_without_a_rule_base_does_not_write_one() {
+        let mut state = TrayState::default();
+        state.set_current_preset("a", "Flat");
+        let text = serde_json::to_string(&state).unwrap();
+        assert!(!text.contains("rule_base"), "{text}");
     }
 
     #[test]

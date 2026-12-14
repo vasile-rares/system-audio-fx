@@ -588,7 +588,7 @@ Rules live in `tray.json` as `{device?, app?, preset}`. An application rule matc
 file name, case-insensitive (`valorant.exe`). When several matching applications have a session on
 the same endpoint, the **first rule in the list** wins (the UI reorders it); the order of kinds is
 application rule, then device rule, then the default. A rule applies as long as the process has a
-WASAPI session on the endpoint, Active or Inactive but not Expired, and the previous preset
+WASAPI session on the endpoint, Active or Inactive but not Expired (only Active since D-61), and the previous preset
 returns about 3 s after it ends, so pauses in a game's sound do not flip the preset. Effects still
 apply to all audio, the rule only chooses the preset (project.md keeps "different effects per
 application" out of scope). Rejected: matching on the full path (breaks when a game updates into a
@@ -841,6 +841,37 @@ the endpoint without a file (`rule: preset "Bass boost" applied to HyperX Cloud 
 kept the rule when the tray rewrote it. Not run: the submenu (one endpoint only; covered by tests),
 two endpoints at once and `device reset` on an existing file (covered by tests; step 7 does the
 real one).
+
+### D-61 · M4 step 5: rules per application, the return restores what was there (refines D-51)
+
+Four values chosen by Claude as the recommended defaults, **not** answered by the owner (who said
+"fă cu valorile recomandate"); change any of them whenever the owner wants. (1) **Return:** a rule
+that begins writes its preset into the endpoint's own file and saves in `tray.json`
+(`devices.<guid>.rule_base`: the text before or none, the preset that counted, what the rule wrote);
+about 3 s after the application is gone the tray puts the old text back (or removes the file), but
+only while the file still holds what the rule wrote: if the owner applied another preset meanwhile,
+that stays. The `rule_base` survives a restart: a new tray ends a rule whose game is gone, and
+continues one whose game is still there. (2) **Sessions:** the tray's loop looks every second at the
+WASAPI sessions (`IAudioSessionManager2`; only Active ones count, the system sounds are skipped,
+exe name from the process ID) of the endpoints some rule can apply to; no notifications. (3) **Rule shape:** `{app?,
+device?, preset, name?}`, at least one of `app` and `device`; with only `device` it stays the start
+rule of D-60. (4) **Endpoints:** an `app` rule applies on every managed endpoint where that
+application has a session, or only on its `device` when it names one; each endpoint has its own
+clock. Rejected: WASAPI session notifications (COM callbacks and threads for a one-second gain),
+returning to a fixed "default preset" (it would erase what the owner had), restoring without
+comparing (it would undo a change the owner made during the game), watching the process list
+instead of sessions (a program that is open but silent would trigger the rule).
+**Changed by the owner after the first desktop run:** only Active sessions count, not Inactive
+ones as D-51 said. On the desktop Discord kept an Inactive session open after the call ended, so a
+rule would have stayed on while Discord was open; Brave playing a video is Active. Rejected: Active
+or Inactive (a rule per program that merely stays open), a per-rule `when` field (not needed yet).
+Cost: in a game, a silence longer than 3 s ends the rule and it begins again when sound returns.
+**Verified on the desktop (HyperX Cloud 2, `discorddevelopment.exe` as the stand-in):** `Vocal` was
+applied one second after the tray started while Discord was Active and, on a later call, at the
+first sound; it ended about 3-4 s after leaving the call and the old file (Bass boost) was back,
+`rule_base` gone; a tray started with a rule left in `tray.json` and the program silent ended it
+after about 5 s. Not run: two endpoints at once and two rules fighting for one endpoint (tests only;
+step 7).
 
 ## Open
 

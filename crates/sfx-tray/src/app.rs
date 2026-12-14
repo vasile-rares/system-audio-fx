@@ -1,14 +1,19 @@
 //! What the tray does when the owner uses its menu: the part that can be tested without a
 //! window (D-59). `gui` is the thin layer that shows the icon and calls this.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use serde_json::Value;
 use sfx_ipc::protocol::{DevicesResult, PresetParams, PresetsResult, Request, method};
 
+use crate::apprules::{Machine, Step, may_apply, wanted};
 use crate::autostart::Autostart;
 use crate::menu::{Action, DeviceMenu, MenuModel};
 use crate::service::{Locations, Service};
+use crate::sessions::{NoSessions, SessionSource};
 
 /// What the caller must still do after an action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,16 +31,66 @@ pub struct App {
     autostart: Autostart,
     /// The program Windows starts at sign-in when autostart is on.
     exe: PathBuf,
+    sessions: Arc<dyn SessionSource>,
+    /// Which endpoints are under an application rule; made at the first `tick`, when the clock
+    /// is known and `tray.json` can say what a previous run left behind.
+    rules: Mutex<Option<Machine>>,
 }
 
 impl App {
+    /// An app that sees no sessions: application rules never apply. The real tray adds
+    /// `SystemSessions` with `with_sessions`.
     pub fn new(service: Service, locations: Locations, autostart: Autostart, exe: PathBuf) -> Self {
         Self {
             service,
             locations,
             autostart,
             exe,
+            sessions: Arc::new(NoSessions),
+            rules: Mutex::new(None),
         }
+    }
+
+    pub fn with_sessions(mut self, sessions: Arc<dyn SessionSource>) -> Self {
+        self.sessions = sessions;
+        self
+    }
+
+    /// One look at the audio sessions (D-51, D-61): begins, switches and ends application rules.
+    /// Returns the lines for the log; empty when nothing happened. Cheap when no rule names an
+    /// application and none is in force.
+    pub fn tick(&self, now: Instant) -> Vec<String> {
+        let Ok(mut guard) = self.rules.lock() else {
+            return Vec::new();
+        };
+        let machine = guard.get_or_insert_with(|| Machine::resume(self.service.resumable(), now));
+        let rules = self.service.app_rules();
+        if rules.is_empty() && machine.is_idle() {
+            return Vec::new();
+        }
+        let managed = self.service.managed_ids();
+        let wanted_presets: BTreeMap<String, Option<String>> = managed
+            .into_iter()
+            .map(|endpoint| {
+                let preset = may_apply(&rules, &endpoint)
+                    .then(|| {
+                        let apps = self.sessions.apps_on(&endpoint);
+                        wanted(&rules, &endpoint, &apps).map(|rule| rule.preset.clone())
+                    })
+                    .flatten();
+                (endpoint, preset)
+            })
+            .collect();
+        machine
+            .tick(now, &wanted_presets)
+            .into_iter()
+            .map(|step| match step {
+                Step::Begin { endpoint, preset } | Step::Switch { endpoint, preset } => {
+                    self.service.begin_rule(&endpoint, &preset)
+                }
+                Step::End { endpoint } => self.service.end_rule(&endpoint),
+            })
+            .collect()
     }
 
     /// What the menu should show now: a flat list of presets with at most one managed endpoint,
@@ -128,7 +183,8 @@ mod tests {
     use crate::service::{Locations, Service};
     use std::fs;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
 
     fn apply(device: Option<&str>, name: &str) -> Action {
         Action::ApplyPreset {
@@ -268,6 +324,120 @@ mod tests {
         };
         assert!(devices[0].presets[0].current, "HyperX has Loud");
         assert!(!devices[1].presets[0].current, "VG248 does not");
+    }
+
+    #[test]
+    fn an_application_rule_applies_while_the_program_plays_and_is_taken_back_after_the_delay() {
+        use crate::apprules::RETURN_DELAY;
+        use crate::devices::{Device, FixedDevices};
+        use crate::sessions::FixedSessions;
+        use crate::state::{Rule, TrayState};
+
+        const HYPERX: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+        const MONITOR: &str = "35393ece-fd95-4e26-a094-a91b634e9e10";
+        let mut fixture = Fixture::new("rules");
+        fixture.preset("Loud", LOUD);
+        let sessions = Arc::new(FixedSessions::default());
+        let device = |id: &str, name: &str| Device {
+            id: id.into(),
+            name: name.into(),
+        };
+        fixture.app = App::new(
+            Service::new(fixture.locations.clone())
+                .with_probe(Duration::from_millis(5))
+                .with_devices(Arc::new(FixedDevices {
+                    devices: vec![device(HYPERX, "HyperX"), device(MONITOR, "VG248")],
+                    default: None,
+                })),
+            fixture.locations.clone(),
+            Autostart::at(&fixture.key, "system-audio-fx"),
+            PathBuf::from(r"C:\x\sfx-tray.exe"),
+        )
+        .with_sessions(sessions.clone());
+        TrayState {
+            rules: vec![Rule {
+                device: None,
+                app: Some("Game.exe".into()),
+                preset: "Loud".into(),
+                name: None,
+            }],
+            ..TrayState::default()
+        }
+        .save(&fixture.locations.tray)
+        .unwrap();
+        let t0 = Instant::now();
+
+        assert!(fixture.app.tick(t0).is_empty(), "nothing plays");
+        sessions.set(MONITOR, &["game.exe"]);
+        let lines = fixture.app.tick(t0);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("VG248"), "{lines:?}");
+        assert_eq!(
+            fs::read_to_string(fixture.locations.config_of(MONITOR)).unwrap(),
+            LOUD
+        );
+        assert!(!fixture.locations.config_of(HYPERX).exists());
+        assert!(fixture.app.tick(t0).is_empty(), "no second begin");
+
+        sessions.set(MONITOR, &[]);
+        assert!(fixture.app.tick(t0).is_empty());
+        assert!(fixture.app.tick(t0 + RETURN_DELAY / 2).is_empty());
+        let lines = fixture.app.tick(t0 + RETURN_DELAY);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!fixture.locations.config_of(MONITOR).exists());
+        assert!(fixture.app.tick(t0 + RETURN_DELAY * 2).is_empty());
+    }
+
+    #[test]
+    fn a_tray_restarted_in_the_middle_of_a_rule_takes_it_back_when_the_program_is_gone() {
+        use crate::apprules::RETURN_DELAY;
+        use crate::devices::{Device, FixedDevices};
+        use crate::sessions::FixedSessions;
+        use crate::state::{Rule, TrayState};
+
+        const HYPERX: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+        let fixture = Fixture::new("restart");
+        fixture.preset("Loud", LOUD);
+        let sessions = Arc::new(FixedSessions::default());
+        let make = || {
+            App::new(
+                Service::new(fixture.locations.clone())
+                    .with_probe(Duration::from_millis(5))
+                    .with_devices(Arc::new(FixedDevices {
+                        devices: vec![Device {
+                            id: HYPERX.into(),
+                            name: "HyperX".into(),
+                        }],
+                        default: None,
+                    })),
+                fixture.locations.clone(),
+                Autostart::at(&fixture.key, "system-audio-fx"),
+                PathBuf::from(r"C:\x\sfx-tray.exe"),
+            )
+            .with_sessions(sessions.clone())
+        };
+        TrayState {
+            rules: vec![Rule {
+                device: None,
+                app: Some("game.exe".into()),
+                preset: "Loud".into(),
+                name: None,
+            }],
+            ..TrayState::default()
+        }
+        .save(&fixture.locations.tray)
+        .unwrap();
+        let t0 = Instant::now();
+        sessions.set(HYPERX, &["game.exe"]);
+        assert_eq!(make().tick(t0).len(), 1);
+
+        // The tray is gone and the game too; a new tray finds the rule in tray.json.
+        sessions.set(HYPERX, &[]);
+        let second = make();
+        assert!(second.tick(t0).is_empty());
+        assert!(fixture.locations.config_of(HYPERX).exists());
+        assert_eq!(second.tick(t0 + RETURN_DELAY).len(), 1);
+        assert!(!fixture.locations.config_of(HYPERX).exists());
     }
 
     #[test]
