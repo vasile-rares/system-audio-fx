@@ -65,9 +65,20 @@ pub fn tray_path() -> PathBuf {
     root().join("tray.json")
 }
 
-/// `%ProgramData%\system-audio-fx\install.json`: the devices the install service manages (D-63).
+/// `%ProgramData%\system-audio-fx\install`: the install service's own folder. Only administrators
+/// and SYSTEM may write in it (D-68); everybody may read.
+pub fn install_dir() -> PathBuf {
+    root().join("install")
+}
+
+/// `install\install.json`: the devices the install service manages (D-63).
 pub fn install_path() -> PathBuf {
-    root().join("install.json")
+    install_dir().join("install.json")
+}
+
+/// `%ProgramData%\system-audio-fx\backup`: registry exports made before a device is changed.
+pub fn backup_dir() -> PathBuf {
+    root().join("backup")
 }
 
 /// `run\<endpoint>.bin`.
@@ -86,7 +97,8 @@ mod tests {
         assert!(run_dir().ends_with(r"system-audio-fx\run"));
         assert!(presets_dir().ends_with(r"system-audio-fx\presets"));
         assert!(tray_path().ends_with(r"system-audio-fx\tray.json"));
-        assert!(install_path().ends_with(r"system-audio-fx\install.json"));
+        assert!(install_path().ends_with(r"system-audio-fx\install\install.json"));
+        assert!(backup_dir().ends_with(r"system-audio-fx\backup"));
     }
 
     #[test]

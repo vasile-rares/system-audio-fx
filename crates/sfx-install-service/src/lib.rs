@@ -10,16 +10,28 @@
 //! - `device`: `add_device` and `remove_device`.
 //! - `limiter`: at most 3 repairs in 10 minutes per device, then a conflict.
 //! - `fake`: an in-memory `System` for tests.
+//! - `layout`: where the DLL and its source copy live under `Program Files`.
+//! - `report`: the text of `status`.
+//! - `audio`, `setup`: stopping the audio service, folders and permissions (Windows only).
+//! - `winsys`: the real `System` on the registry and the file system (Windows only).
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+#[cfg(windows)]
+pub mod audio;
 pub mod config;
 pub mod device;
 pub mod fake;
+pub mod layout;
 pub mod limiter;
 pub mod plan;
+pub mod report;
+#[cfg(windows)]
+pub mod setup;
 pub mod slot;
 pub mod system;
+#[cfg(windows)]
+pub mod winsys;
 
 pub use config::{ConfigError, Device, InstallConfig};
 pub use device::{AddError, AddOptions, RemoveError, add_device, remove_device};

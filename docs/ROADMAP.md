@@ -18,7 +18,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
 | M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
 | M4 | Tray service and IPC | done on the desktop (D-45..D-62); laptop not retested |
-| M5 | Install service | in progress: steps 1-2 done (D-66, D-67) |
+| M5 | Install service | in progress: steps 1-3 done (D-66..D-68) |
 | M6 | Interface | |
 | M7 | Next effects | |
 | M8 | External plugins (CLAP, VST3) | |
@@ -104,7 +104,9 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   under a running graph changes nothing until `audiosrv` restarts, "Audio enhancements" off is
   `FxProperties {1da5d803-...},5` = 1. Step 2 is done (D-67): the library `sfx-install-service`
   (`install.json`, `observe`, `plan`, `add_device` / `remove_device`, the repair limiter) with a
-  fake machine, 45 tests, no Windows code. Next: step 3, the real `System` and the CLI.
+  fake machine, 45 tests, no Windows code. Step 3 is done on the desktop (D-68): the real `System`
+  on `winreg`, the CLI, and both endpoints registered by it instead of the scripts. Next: step 4, the
+  service.
 - **Open questions:** the UI framework and the licence are decided later (the config format is
   decided, D-35).
 - **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
@@ -259,8 +261,10 @@ replaces the `.ps1` scripts. Steps, each building and passing the checks:
    per device), `observe` and the pure `plan` over the `System` trait with `FakeSystem`,
    `add_device` / `remove_device`, `Plan::limit` with `RepairLimiter` (3 repairs in 10 minutes,
    then `conflict`); 45 tests, no Windows code yet.
-3. **Real registry and CLI**: `install`, `uninstall`, `update`, `device add|remove|list|repair`,
-   `status`; test on the desktop (HyperX and VG248), then the scripts are not needed.
+3. **Real registry and CLI** - **done on the desktop** (D-68): `WindowsSystem` (`winreg`),
+   `install`, `update`, `uninstall`, `status`, `device list|add|remove|repair`; HyperX and VG248
+   migrated from the scripts and registered by the CLI (59 tests). `update`, `uninstall`,
+   `device remove` and a real `repair` are still to be run (step 6).
 4. **Service**: `windows-service`, `RegNotifyChangeKeyValue` plus a check every 5 minutes, the
    status file, `simulate-driver-update`.
 5. **Tray**: reads the status file, balloons for repaired / conflict / enhancements off, menu item

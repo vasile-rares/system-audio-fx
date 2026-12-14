@@ -594,6 +594,37 @@ channels of a surround frame.
   tests; the workspace asks for no `unwrap` in real code (D-03), but a test that panics is how it
   fails, so there it is fine.
 
+## A real machine behind the trait, a closure that cleans up (M5 step 3)
+
+- **One `impl` for the real thing, the root as a parameter:** `WindowsSystem::under(root, prefix,
+  layout)` takes the registry root as an argument, so the production code passes `HKEY_LOCAL_MACHINE`
+  and an empty prefix, and the tests pass `HKEY_CURRENT_USER` and a scratch key. The same code runs
+  in both, which is the dependency injection you would do with a constructor argument in C#, but
+  here it needs no mocking library and no interface for the registry itself.
+- **`#[cfg(windows)]` on a module:** the line before `pub mod winsys;` removes the whole module
+  on other systems, so the pure parts of the crate still compile and test anywhere. `#[cfg(test)]`
+  is the same mechanism with "tests only"; C++ `#ifdef _WIN32`, but checked by the compiler as
+  part of the language.
+- **`while_stopped(|| { .. })`:** a function that takes a closure, runs it between "stop audio" and
+  "start audio", and starts audio whatever the closure returned. It is `try { } finally { }`
+  written as a function; the closure borrows `&mut system` from the caller for the call and gives
+  it back, which a C++ lambda capturing by reference does too but without the compiler checking
+  that nobody else touches it meanwhile.
+- **`FnOnce` and `FnMut` in a signature:** `work: impl FnOnce() -> Result<T>` says "I call it once"
+  and so it may move things out of what it captured; `wait_until` takes `impl FnMut() -> Result<bool>`
+  because it calls the check many times and the check may change its own state.
+- **`anyhow::Result` and `Context`:** in the binary every error is converted into one type that can
+  carry a chain of messages. `.context("cannot copy the DLL")?` adds "what I was doing" on top of
+  the original cause, and `{error:#}` prints the whole chain on one line; the library keeps its
+  precise `thiserror` types (`AddError`), the binary does not need to match on them.
+- **`clap` derive:** a struct with `#[derive(Parser)]` and an `enum` with `#[derive(Subcommand)]`
+  become the command line, with `--help` and the checking of arguments written for you;
+  `#[arg(long)] replace: bool` is `--replace`. `#[derive(ValueEnum)]` does the same for a fixed set
+  of words (`efx`, `mfx`, `sfx`). It is `System.CommandLine` with the model as the only source.
+- **`let ... else`, `?` on `Option` and `filter`:** `clsid.filter(|text| !text.trim().is_empty())`
+  keeps the value only if the test passes, so an empty string in the registry becomes "no value"
+  in one step.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

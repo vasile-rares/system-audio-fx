@@ -1001,6 +1001,39 @@ installed DLL against the source copy), the `reg export` into `backup\`, and the
 that every fake would implement together; a limiter that clears its history after the hour (three
 free tries every hour against a driver that undoes each one).
 
+### D-68 · M5 step 3: the real `System` on `winreg`, the CLI, and `install\` as a locked folder
+**Registry:** `WindowsSystem` implements `System` with `winreg` (safe API, no `unsafe` of ours) and
+`std::fs`; the registry root is a parameter, so 9 tests run the same code against a scratch key
+under `HKCU` without administrator rights, and one of them is the whole driver-update repair.
+`write_slot` opens `FxProperties` with only `KEY_SET_VALUE` (Administrators have no `CreateSubKey`
+there, D-23) and writes the class ID last when it goes in and first when it goes out. A class is
+`Ok` when its values equal the ones the old scripts wrote (checked against the real machine: the
+scripts' registration reads `ok`). `DllState::Different` is a byte comparison of the installed DLL
+with the source copy (600 KB, no hash crate); without a source copy it is `Ok`. **Layout (D-65
+refined, D-66):** `Program Files\system-audio-fx\sfx_apo.dll` is what `audiodg` loads and what the COM
+class points at, `bin\sfx_apo.dll` is the source copy; no System32. **CLI** (`clap` + `anyhow`,
+one `.exe`): `install [--dll]`, `update <dll>`, `uninstall`, `status`, `device list [--all]`,
+`device add <guid> [--slot] [--replace] [--restart-audio]`, `device remove`, `device repair [guid]`.
+`device add` refuses before the classes exist, exports the endpoint's `FxProperties` with `reg
+export` into `backup\` first, then registers, then saves `install.json`. Audio is stopped and
+started with `net` and `sc` (the old scripts' way; `while_stopped` starts it again whatever the work
+returned) only for `update`, `uninstall` and `--restart-audio`. **Permissions:** `install.json` moved
+to `ProgramData\system-audio-fx\install\install.json` (changes D-63's path): Users may create files
+in `system-audio-fx` (found with `icacls`), and an atomic write makes a new file that would not
+keep an ACL set on the old one, so the folder carries it (inheritance removed; SYSTEM and
+Administrators full, Users read); `backup\` is Administrators and SYSTEM only. `prepare_folders`
+also makes `logs`, `config` and `run` with the old scripts' permissions. Rejected: `windows` crate
+registry calls for this step (more `unsafe` for the same result; step 4 brings it for
+`RegNotifyChangeKeyValue`), a hash crate, the service API for stopping audio, a command to adopt a
+registration made by the scripts (D-65: unregister first).
+**Verified on the desktop (elevated):** `unregister-apo.ps1 -BackupDir` for each endpoint, then
+`install`, `device add c9e83f64-... --slot efx --replace` and `device add 35393ece-...
+--restart-audio`: `status` reads DLL, classes and both devices `ok`; `install.json` kept the
+original EFX of the HyperX (Equalizer APO's `{EC1CC9CE-...}`, `replace: true`) and `null` for
+the VG248; the new `audiodg` locked the APO on the HyperX; `install\` has the intended ACL and
+`backup\` refuses a normal user. Not run for real yet: `update`, `uninstall`, `device remove` and
+`device repair` (covered by tests; `repair` is exercised for real in steps 4 and 6).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.
