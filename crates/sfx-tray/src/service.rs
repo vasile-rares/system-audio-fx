@@ -49,6 +49,8 @@ pub struct Locations {
     pub presets_dir: PathBuf,
     /// `tray.json`.
     pub tray: PathBuf,
+    /// `state\install-status.json`, written by the install service (D-69).
+    pub install_status: PathBuf,
 }
 
 impl Locations {
@@ -60,6 +62,7 @@ impl Locations {
             run_dir: paths::run_dir(),
             presets_dir: paths::presets_dir(),
             tray: paths::tray_path(),
+            install_status: paths::install_status_path(),
         }
     }
 
@@ -71,6 +74,7 @@ impl Locations {
             run_dir: root.join("run"),
             presets_dir: root.join("presets"),
             tray: root.join("tray.json"),
+            install_status: root.join("state").join("install-status.json"),
         }
     }
 

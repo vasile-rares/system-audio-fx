@@ -1067,6 +1067,28 @@ a film), ignoring our own writes by timing (fragile), polling only.
 of c9e83f64-...` in the log, `repaired_at` set, `events` 3 after the echo look), twice in a row. Not
 run yet: a conflict (four simulations in 10 minutes), a crash restart of the service, `uninstall`.
 
+### D-70 · M5 step 5: the tray reads the install status file
+**Where the types live:** `StatusFile`, `DeviceStatus`, `DeviceState` and `FilesStatus` moved from
+`sfx-install-service` to `sfx_ipc::install_status` (with `parse`, `to_json` and `same_news`); the
+service keeps only the function `status::build`. The tray must not depend on the install crate
+(it would pull `winreg`, `windows-service` and the CLI into the tray), and a Rust `impl` must sit
+in the crate that defines the type, so the methods moved with it. Rejected: the tray with its own
+copy of the JSON structs (two definitions drift apart).
+**Rules (`sfx-tray::installwatch`, pure, a passed-in clock):** no file means silence (the service
+is optional); the first look reports only what is wrong now (a problem state, enhancements off, the
+files), not old repairs; after that nothing happens while `events` is the same, and a diff says
+what is new: `repaired_at` changed → "Registration restored on <device>", a problem state entered
+→ a balloon with the detail, enhancements newly off, the files repaired or broken. If `updated` is
+older than 15 minutes the service is taken as dead and that is said once until it is fresh again.
+Device names come from the same `devices` call the menu uses, with the first 8 characters of the
+GUID as a fallback. The balloons and the log line are the same text.
+**Menu:** "Open sound settings" is always shown and runs `explorer ms-settings:sound` (`Action::
+OpenSoundSettings` → `Outcome::OpenUri`), the place where the owner turns "Audio enhancements"
+back on. Not done: a warning line in the menu when a device is in conflict (balloons only for now).
+**Checked:** 10 tests of `installwatch`, 2 in `app`, the menu test; the whole workspace builds,
+589 tests pass, clippy and fmt are clean. **On the desktop:** the owner ran the new tray with the
+service active (a simulated driver update, the menu item, enhancements off) and everything worked.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

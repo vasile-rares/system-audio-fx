@@ -11,7 +11,7 @@ pub use sfx_ipc::log::Level;
 use crate::config::InstallConfig;
 use crate::limiter::RepairLimiter;
 use crate::plan::{Action, Outcome, apply, plan};
-use crate::status::{DeviceState, StatusFile};
+use crate::status::{DeviceState, StatusFile, build as build_status};
 use crate::system::{System, observe};
 
 /// A status file that is the same as the last one is still rewritten this often, so the tray can
@@ -87,7 +87,7 @@ impl<S: System> Checker<S> {
             log.push(describe_outcome(outcome));
         }
 
-        let status = StatusFile::build(self.previous.as_ref(), &plan, &outcomes, now);
+        let status = build_status(self.previous.as_ref(), &plan, &outcomes, now);
         self.note_changes(&status, &mut log);
         self.write_status(status, now, &mut log);
         log

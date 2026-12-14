@@ -1,158 +1,84 @@
-//! `state\install-status.json`: what the service tells the tray (D-64).
-//!
-//! The service sits in session 0 and cannot show anything, so it writes how every managed device
-//! stands and a counter, `events`, that grows whenever something worth a balloon changed. The
-//! tray reads the file once a second and compares the counter with the last one it saw.
+//! Builds `state\install-status.json` from what one look saw and did (D-64, D-69). The file's
+//! types are in `sfx_ipc::install_status`, which the tray reads too; the building stays here,
+//! because it needs `Plan` and `Outcome`. (An `impl StatusFile` could not be written in this crate
+//! anyway: a type's own methods must be in the crate that defines it.)
 
-use serde::{Deserialize, Serialize};
+pub use sfx_ipc::install_status::{DeviceState, DeviceStatus, FilesStatus, StatusFile, VERSION};
 
 use crate::plan::{Action, FilesState, Outcome, Plan, Registration};
-use crate::slot::Slot;
 
-pub const VERSION: u32 = 1;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum FilesStatus {
-    Ok,
-    /// The DLL or a class registration was put back during this look.
-    Repaired,
-    /// Putting it back failed; the next look tries again.
-    Failed,
-    /// Repaired too often: left alone for now (D-64).
-    Conflict,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeviceState {
-    Ok,
-    /// The slot was put back during this look.
-    Repaired,
-    /// The endpoint is not in the registry (the driver made a new one?).
-    Missing,
-    /// Another APO holds our slot and `replace` was not chosen.
-    SlotTaken,
-    Conflict,
-    RepairFailed,
-    Unreadable,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeviceStatus {
-    pub id: String,
-    pub slot: Slot,
-    pub state: DeviceState,
-    /// The holder of the slot, or the error, depending on `state`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
-    /// "Audio enhancements" is off: nothing runs, whatever the registration says (D-66).
-    pub enhancements_off: bool,
-    /// Unix seconds of the last repair of this device, kept after the state is `ok` again.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repaired_at: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StatusFile {
-    pub version: u32,
-    /// Grows by one whenever a device or the files changed in a way worth telling.
-    pub events: u64,
-    /// Unix seconds of the last look; a stale one means the service is not running.
-    pub updated: u64,
-    pub files: FilesStatus,
-    pub devices: Vec<DeviceStatus>,
-}
-
-impl StatusFile {
-    /// The status after one look: `plan` is what was seen, `outcomes` what was done about it.
-    pub fn build(
-        previous: Option<&StatusFile>,
-        plan: &Plan,
-        outcomes: &[Outcome],
-        now: u64,
-    ) -> StatusFile {
-        let devices: Vec<DeviceStatus> = plan
-            .devices
-            .iter()
-            .map(|report| {
-                let before = previous.and_then(|p| p.devices.iter().find(|d| d.id == report.id));
-                let repair = outcomes
-                    .iter()
-                    .find(|o| matches!(&o.action, Action::SetSlot { id, .. } if *id == report.id));
-                let mut repaired_at = before.and_then(|d| d.repaired_at);
-                let (state, detail) = match (&report.registration, repair) {
-                    (_, Some(Outcome { result: Ok(()), .. })) => {
-                        repaired_at = Some(now);
-                        (DeviceState::Repaired, None)
-                    }
-                    (_, Some(Outcome { result: Err(e), .. })) => {
-                        (DeviceState::RepairFailed, Some(e.0.clone()))
-                    }
-                    (Registration::Ok, None) => (DeviceState::Ok, None),
-                    // A repair is planned only together with an outcome; kept for completeness.
-                    (Registration::NeedsRepair, None) => (DeviceState::RepairFailed, None),
-                    (Registration::Missing, None) => (DeviceState::Missing, None),
-                    (Registration::SlotTaken { holder }, None) => {
-                        (DeviceState::SlotTaken, Some(holder.clone()))
-                    }
-                    (Registration::Conflict, None) => (DeviceState::Conflict, None),
-                    (Registration::Unreadable(why), None) => {
-                        (DeviceState::Unreadable, Some(why.clone()))
-                    }
-                };
-                DeviceStatus {
-                    id: report.id.clone(),
-                    slot: report.slot,
-                    state,
-                    detail,
-                    enhancements_off: report.enhancements_off,
-                    repaired_at,
+/// The status after one look: `plan` is what was seen, `outcomes` what was done about it.
+pub fn build(
+    previous: Option<&StatusFile>,
+    plan: &Plan,
+    outcomes: &[Outcome],
+    now: u64,
+) -> StatusFile {
+    let devices: Vec<DeviceStatus> = plan
+        .devices
+        .iter()
+        .map(|report| {
+            let before = previous.and_then(|p| p.devices.iter().find(|d| d.id == report.id));
+            let repair = outcomes
+                .iter()
+                .find(|o| matches!(&o.action, Action::SetSlot { id, .. } if *id == report.id));
+            let mut repaired_at = before.and_then(|d| d.repaired_at);
+            let (state, detail) = match (&report.registration, repair) {
+                (_, Some(Outcome { result: Ok(()), .. })) => {
+                    repaired_at = Some(now);
+                    (DeviceState::Repaired, None)
                 }
-            })
-            .collect();
+                (_, Some(Outcome { result: Err(e), .. })) => {
+                    (DeviceState::RepairFailed, Some(e.0.clone()))
+                }
+                (Registration::Ok, None) => (DeviceState::Ok, None),
+                // A repair is planned only together with an outcome; kept for completeness.
+                (Registration::NeedsRepair, None) => (DeviceState::RepairFailed, None),
+                (Registration::Missing, None) => (DeviceState::Missing, None),
+                (Registration::SlotTaken { holder }, None) => {
+                    (DeviceState::SlotTaken, Some(holder.clone()))
+                }
+                (Registration::Conflict, None) => (DeviceState::Conflict, None),
+                (Registration::Unreadable(why), None) => {
+                    (DeviceState::Unreadable, Some(why.clone()))
+                }
+            };
+            DeviceStatus {
+                id: report.id.clone(),
+                slot: report.slot.to_string(),
+                state,
+                detail,
+                enhancements_off: report.enhancements_off,
+                repaired_at,
+            }
+        })
+        .collect();
 
-        let file_outcomes: Vec<&Outcome> = outcomes
-            .iter()
-            .filter(|o| !matches!(o.action, Action::SetSlot { .. }))
-            .collect();
-        let files = if plan.files == FilesState::Conflict {
-            FilesStatus::Conflict
-        } else if file_outcomes.iter().any(|o| o.result.is_err()) {
-            FilesStatus::Failed
-        } else if !file_outcomes.is_empty() {
-            FilesStatus::Repaired
-        } else {
-            FilesStatus::Ok
-        };
+    let file_outcomes: Vec<&Outcome> = outcomes
+        .iter()
+        .filter(|o| !matches!(o.action, Action::SetSlot { .. }))
+        .collect();
+    let files = if plan.files == FilesState::Conflict {
+        FilesStatus::Conflict
+    } else if file_outcomes.iter().any(|o| o.result.is_err()) {
+        FilesStatus::Failed
+    } else if !file_outcomes.is_empty() {
+        FilesStatus::Repaired
+    } else {
+        FilesStatus::Ok
+    };
 
-        let mut status = StatusFile {
-            version: VERSION,
-            events: previous.map_or(0, |p| p.events),
-            updated: now,
-            files,
-            devices,
-        };
-        if previous.is_none_or(|p| p.files != status.files || p.devices != status.devices) {
-            status.events += 1;
-        }
-        status
+    let mut status = StatusFile {
+        version: VERSION,
+        events: previous.map_or(0, |p| p.events),
+        updated: now,
+        files,
+        devices,
+    };
+    if previous.is_none_or(|p| p.files != status.files || p.devices != status.devices) {
+        status.events += 1;
     }
-
-    /// Everything but the clock: if this is the same, writing the file again tells nothing new.
-    pub fn same_news(&self, other: &StatusFile) -> bool {
-        self.events == other.events && self.files == other.files && self.devices == other.devices
-    }
-
-    pub fn to_json(&self) -> String {
-        serde_json::to_string_pretty(self).unwrap_or_default()
-    }
-
-    pub fn parse(text: &str) -> Option<StatusFile> {
-        serde_json::from_str::<StatusFile>(text)
-            .ok()
-            .filter(|s| s.version == VERSION)
-    }
+    status
 }
 
 #[cfg(test)]
@@ -161,7 +87,7 @@ mod tests {
     use crate::config::{Device, InstallConfig, VERSION as CONFIG_VERSION};
     use crate::fake::FakeSystem;
     use crate::plan::{apply, plan};
-    use crate::slot::SlotValues;
+    use crate::slot::{Slot, SlotValues};
     use crate::system::{DllState, observe};
 
     const A: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
@@ -198,7 +124,7 @@ mod tests {
         let config = config();
         let plan = plan(&config, &observe(system, &config).unwrap());
         let outcomes = apply(&plan, system);
-        StatusFile::build(previous, &plan, &outcomes, now)
+        build(previous, &plan, &outcomes, now)
     }
 
     #[test]
@@ -289,19 +215,5 @@ mod tests {
         let next = look(&mut system, Some(&status), 200);
         assert_eq!(next.files, FilesStatus::Ok);
         assert!(next.events > status.events);
-    }
-
-    #[test]
-    fn json_round_trips_and_other_versions_are_ignored() {
-        let mut system = machine();
-        system.driver_update(A);
-        let status = look(&mut system, None, 100);
-        let text = status.to_json();
-        assert!(text.contains("\"state\": \"repaired\""), "{text}");
-        assert_eq!(StatusFile::parse(&text), Some(status.clone()));
-
-        let other = text.replace("\"version\": 1", "\"version\": 9");
-        assert_eq!(StatusFile::parse(&other), None);
-        assert_eq!(StatusFile::parse("not json"), None);
     }
 }

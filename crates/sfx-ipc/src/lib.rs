@@ -8,12 +8,14 @@
 //! - `client`: a blocking pipe client, used by `sfx-ctl` and by the tests.
 //! - `paths`: where the files and the pipe live.
 //! - `files`: atomic file writes, shared by the tray and the install service.
+//! - `install_status`: the status file the install service writes and the tray reads.
 //! - `log`: a log file with levels and rotation, shared by the same two.
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod client;
 pub mod files;
+pub mod install_status;
 pub mod layout;
 pub mod log;
 mod mapping;

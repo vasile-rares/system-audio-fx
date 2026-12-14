@@ -3,6 +3,7 @@
 use sfx_ipc::protocol::PresetsResult;
 
 pub const OPEN_FOLDER_ID: &str = "open-presets-folder";
+pub const OPEN_SOUND_SETTINGS_ID: &str = "open-sound-settings";
 pub const AUTOSTART_ID: &str = "autostart";
 pub const EXIT_ID: &str = "exit";
 const PRESET_PREFIX: &str = "preset:";
@@ -104,6 +105,8 @@ pub enum Action {
         name: String,
     },
     OpenPresetsFolder,
+    /// The Windows page where "Audio enhancements" is switched (D-64).
+    OpenSoundSettings,
     ToggleAutostart,
     Exit,
 }
@@ -112,6 +115,7 @@ pub enum Action {
 pub fn action_for(id: &str) -> Option<Action> {
     match id {
         OPEN_FOLDER_ID => Some(Action::OpenPresetsFolder),
+        OPEN_SOUND_SETTINGS_ID => Some(Action::OpenSoundSettings),
         AUTOSTART_ID => Some(Action::ToggleAutostart),
         EXIT_ID => Some(Action::Exit),
         _ => {
@@ -209,6 +213,10 @@ mod tests {
             })
         );
         assert_eq!(action_for(OPEN_FOLDER_ID), Some(Action::OpenPresetsFolder));
+        assert_eq!(
+            action_for(OPEN_SOUND_SETTINGS_ID),
+            Some(Action::OpenSoundSettings)
+        );
         assert_eq!(action_for(AUTOSTART_ID), Some(Action::ToggleAutostart));
         assert_eq!(action_for(EXIT_ID), Some(Action::Exit));
     }

@@ -10,6 +10,7 @@ pub mod devices;
 pub mod files;
 pub mod gui;
 pub mod hotkeys;
+pub mod installwatch;
 pub mod instance;
 pub mod log;
 pub mod menu;

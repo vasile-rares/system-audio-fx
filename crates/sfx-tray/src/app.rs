@@ -7,12 +7,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::Value;
+use sfx_ipc::install_status::StatusFile;
 use sfx_ipc::paths::normalize_endpoint_id;
 use sfx_ipc::protocol::{DevicesResult, PresetParams, PresetsResult, Request, method};
 
 use crate::apprules::{Machine, Step, may_apply, wanted};
 use crate::autostart::Autostart;
 use crate::hotkeys::{self, Command};
+use crate::installwatch::InstallWatch;
 use crate::menu::{Action, DeviceMenu, MenuModel};
 use crate::service::{Locations, Service};
 use crate::sessions::{NoSessions, SessionSource};
@@ -24,7 +26,12 @@ pub enum Outcome {
     Exit,
     /// Show this folder in Explorer.
     Open(PathBuf),
+    /// Open this address (a `ms-settings:` page) the way the Start menu would.
+    OpenUri(String),
 }
+
+/// The Settings page with the "Audio enhancements" switch of every device.
+const SOUND_SETTINGS: &str = "ms-settings:sound";
 
 #[derive(Debug)]
 pub struct App {
@@ -37,6 +44,8 @@ pub struct App {
     /// Which endpoints are under an application rule; made at the first `tick`, when the clock
     /// is known and `tray.json` can say what a previous run left behind.
     rules: Mutex<Option<Machine>>,
+    /// What the install service's status file said last (D-70).
+    install: Mutex<InstallWatch>,
 }
 
 impl App {
@@ -50,6 +59,7 @@ impl App {
             exe,
             sessions: Arc::new(NoSessions),
             rules: Mutex::new(None),
+            install: Mutex::new(InstallWatch::default()),
         }
     }
 
@@ -147,6 +157,39 @@ impl App {
             .collect()
     }
 
+    /// One look at the install service's status file (D-64, D-70): the lines for a balloon and
+    /// the log, empty when nothing changed. `now` is unix seconds. A missing or unreadable file
+    /// is silence: the service may not be installed.
+    pub fn install_notices(&self, now: u64) -> Vec<String> {
+        let status = std::fs::read_to_string(&self.locations.install_status)
+            .ok()
+            .and_then(|text| StatusFile::parse(&text));
+        let Ok(mut watch) = self.install.lock() else {
+            return Vec::new();
+        };
+        let notices = watch.look(status, now);
+        if notices.is_empty() {
+            return Vec::new();
+        }
+        let names = self.device_names();
+        let name = |id: &str| {
+            names
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.chars().take(8).collect())
+        };
+        notices.iter().map(|notice| notice.text(&name)).collect()
+    }
+
+    /// The managed endpoints by GUID, with the names the menu uses.
+    fn device_names(&self) -> BTreeMap<String, String> {
+        self.call(None, method::DEVICES, Value::Null)
+            .ok()
+            .and_then(|result| serde_json::from_value::<DevicesResult>(result).ok())
+            .map(|result| result.devices.into_iter().map(|d| (d.id, d.name)).collect())
+            .unwrap_or_default()
+    }
+
     /// What the menu should show now: a flat list of presets with at most one managed endpoint,
     /// a submenu per endpoint with more (D-60).
     pub fn model(&self) -> MenuModel {
@@ -198,6 +241,7 @@ impl App {
                     .map_err(|e| format!("cannot make the presets folder: {e}"))?;
                 Ok(Outcome::Open(self.locations.presets_dir.clone()))
             }
+            Action::OpenSoundSettings => Ok(Outcome::OpenUri(SOUND_SETTINGS.to_string())),
             Action::ToggleAutostart => {
                 let result = if self.autostart.is_enabled() {
                     self.autostart.disable()
@@ -616,6 +660,70 @@ mod tests {
         assert!(fixture.app.model().autostart);
         fixture.app.perform(&Action::ToggleAutostart).unwrap();
         assert!(!fixture.app.model().autostart);
+    }
+
+    #[test]
+    fn open_sound_settings_names_the_settings_page() {
+        let fixture = Fixture::new("sound");
+        assert_eq!(
+            fixture.app.perform(&Action::OpenSoundSettings).unwrap(),
+            Outcome::OpenUri("ms-settings:sound".to_string())
+        );
+    }
+
+    #[test]
+    fn the_install_status_file_becomes_balloon_lines_with_device_names() {
+        use crate::devices::{Device, FixedDevices};
+        use sfx_ipc::install_status::{DeviceState, DeviceStatus, FilesStatus, VERSION};
+
+        const HYPERX: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+        let mut fixture = Fixture::new("install-status");
+        fixture.app = App::new(
+            Service::new(fixture.locations.clone())
+                .with_probe(Duration::from_millis(5))
+                .with_devices(Arc::new(FixedDevices {
+                    devices: vec![Device {
+                        id: HYPERX.into(),
+                        name: "HyperX Cloud 2".into(),
+                    }],
+                    default: None,
+                })),
+            fixture.locations.clone(),
+            Autostart::at(&fixture.key, "system-audio-fx"),
+            PathBuf::from(r"C:\x\sfx-tray.exe"),
+        );
+        let write = |events: u64, repaired_at: Option<u64>| {
+            let status = StatusFile {
+                version: VERSION,
+                events,
+                updated: 1000,
+                files: FilesStatus::Ok,
+                devices: vec![DeviceStatus {
+                    id: HYPERX.into(),
+                    slot: "efx".into(),
+                    state: DeviceState::Ok,
+                    detail: None,
+                    enhancements_off: false,
+                    repaired_at,
+                }],
+            };
+            fs::create_dir_all(fixture.locations.install_status.parent().unwrap()).unwrap();
+            fs::write(&fixture.locations.install_status, status.to_json()).unwrap();
+        };
+
+        assert!(fixture.app.install_notices(1000).is_empty(), "no file yet");
+        write(1, None);
+        assert!(fixture.app.install_notices(1000).is_empty(), "first look");
+        write(2, Some(1005));
+        let lines = fixture.app.install_notices(1006);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("HyperX Cloud 2"), "{lines:?}");
+        assert!(fixture.app.install_notices(1007).is_empty(), "told once");
+        fs::write(&fixture.locations.install_status, "not json").unwrap();
+        assert!(
+            fixture.app.install_notices(1008).is_empty(),
+            "unreadable is silence"
+        );
     }
 
     #[test]

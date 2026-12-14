@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, mpsc};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
@@ -19,7 +19,8 @@ use crate::app::{App, Outcome};
 use crate::hotkeys::{self, Bound};
 use crate::log;
 use crate::menu::{
-    AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, PresetItem, Presets, action_for, preset_id,
+    AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, OPEN_SOUND_SETTINGS_ID, PresetItem, Presets,
+    action_for, preset_id,
 };
 use crate::notify::Balloons;
 
@@ -84,6 +85,12 @@ pub fn run(app: &App) -> Result<(), String> {
                         log::error(&format!("cannot open {}: {e}", folder.display()));
                     }
                 }
+                Ok(Outcome::OpenUri(uri)) => {
+                    // Explorer hands a `ms-settings:` address to the Settings app.
+                    if let Err(e) = Command::new("explorer").arg(&uri).spawn() {
+                        log::error(&format!("cannot open {uri}: {e}"));
+                    }
+                }
                 Err(why) => log::error(&format!("{action:?} failed: {why}")),
             }
             changed = true;
@@ -95,6 +102,10 @@ pub fn run(app: &App) -> Result<(), String> {
             changed |= !lines.is_empty();
             for line in lines {
                 log::info(&line);
+            }
+            for line in app.install_notices(unix_now()) {
+                log::info(&line);
+                say(&line);
             }
         }
         if changed || last_refresh.elapsed() >= REFRESH {
@@ -184,6 +195,12 @@ impl Shortcuts {
     }
 }
 
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
 /// Rebuilds the menu when what it should show is not what it shows.
 fn refresh(app: &App, tray: &TrayIcon, shown: &mut MenuModel) {
     let model = app.model();
@@ -227,6 +244,12 @@ fn build_menu(model: &MenuModel) -> Result<Menu, tray_icon::menu::Error> {
     menu.append(&MenuItem::with_id(
         OPEN_FOLDER_ID,
         "Open presets folder",
+        true,
+        None,
+    ))?;
+    menu.append(&MenuItem::with_id(
+        OPEN_SOUND_SETTINGS_ID,
+        "Open sound settings",
         true,
         None,
     ))?;

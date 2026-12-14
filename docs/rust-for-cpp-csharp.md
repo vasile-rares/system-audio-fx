@@ -652,6 +652,25 @@ channels of a surround frame.
 - **`ctrlc::set_handler(move || ..)`** is a Ctrl+C handler as a closure; it runs on its own thread,
   which is why it only sets the stop event and returns.
 
+## Where an `impl` may live, comparing two states (M5 step 5)
+
+- **The orphan rule:** `impl StatusFile { .. }` must be in the crate that defines `StatusFile`.
+  (In C++ you can add a member function only in the class definition, but free functions can be
+  anywhere; in C# `partial` only works inside one assembly. Rust is stricter: you cannot add inherent
+  methods to a foreign type at all.) So when the tray and the service both needed the type, the
+  type and its methods moved to `sfx-ipc`, the crate both already depend on, and what only the
+  service needs stayed behind as a free function (`status::build`).
+- **`Option` for "the state before":** `InstallWatch` keeps `last: Option<StatusFile>`. `None` is
+  the first look, so one `match` separates "start: report what is wrong now" from "later: report
+  what changed". In C# this would be a nullable field plus an `if (last == null)`; here the
+  compiler makes you handle both cases.
+- **`Mutex<InstallWatch>` inside `App`:** `App` is shared by reference between the pipe threads
+  and the GUI loop, so the one piece of state that changes (`look` takes `&mut self`) sits in a
+  `Mutex`, like `lock (_gate)` in C#, but the data is inside the lock and cannot be touched
+  without taking it.
+- **A pure function with a passed-in clock:** `look(status, now)` takes the time as an argument,
+  so the "stale after 15 minutes" tests just pass bigger numbers; nothing sleeps.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.
