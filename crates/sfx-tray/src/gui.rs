@@ -1,10 +1,12 @@
 //! The icon, its menu and the Win32 message loop (D-52, D-59). Everything that decides
 //! something is in `app` and `menu`; this file only shows it and passes clicks on.
 
+use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 use windows::Win32::Foundation::HANDLE;
@@ -14,10 +16,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::app::{App, Outcome};
+use crate::hotkeys::{self, Bound};
 use crate::log;
 use crate::menu::{
     AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, PresetItem, Presets, action_for, preset_id,
 };
+use crate::notify::Balloons;
 
 /// How often the presets folder is looked at (D-59).
 const REFRESH: Duration = Duration::from_secs(2);
@@ -47,6 +51,19 @@ pub fn run(app: &App) -> Result<(), String> {
         .build()
         .map_err(|e| format!("tray icon: {e}"))?;
     log::info("the tray icon is shown");
+    let balloons = Balloons::find(tray.window_handle() as isize);
+    match &balloons {
+        Some(balloons) => log::info(&format!("balloons are sent to icon id {}", balloons.id())),
+        None => log::warn("the icon's notification entry was not found: no balloons"),
+    }
+    let say = |text: &str| {
+        if let Some(balloons) = &balloons
+            && !balloons.show("System Audio FX", text)
+        {
+            log::warn("Windows refused a balloon");
+        }
+    };
+    let shortcuts = Shortcuts::register(app, &say);
 
     let mut last_refresh = Instant::now();
     let mut last_look = Instant::now();
@@ -71,6 +88,7 @@ pub fn run(app: &App) -> Result<(), String> {
             }
             changed = true;
         }
+        changed |= shortcuts.handle(app, &say);
         if last_look.elapsed() >= LOOK {
             last_look = Instant::now();
             let lines = app.tick(last_look);
@@ -83,6 +101,86 @@ pub fn run(app: &App) -> Result<(), String> {
             last_refresh = Instant::now();
             refresh(app, &tray, &mut shown);
         }
+    }
+}
+
+/// The global shortcuts of `tray.json` that Windows accepted (D-62).
+struct Shortcuts {
+    /// Kept alive: dropping the manager gives the keys back.
+    _manager: Option<GlobalHotKeyManager>,
+    bound: HashMap<u32, Bound>,
+}
+
+impl Shortcuts {
+    /// Registers what `tray.json` asks for. What cannot be registered is logged and said in a
+    /// balloon; the others work.
+    fn register(app: &App, say: &dyn Fn(&str)) -> Self {
+        let (wanted, problems) = hotkeys::parse(&app.hotkeys());
+        for problem in &problems {
+            log::warn(problem);
+            say(problem);
+        }
+        if wanted.is_empty() {
+            return Self {
+                _manager: None,
+                bound: HashMap::new(),
+            };
+        }
+        let manager = match GlobalHotKeyManager::new() {
+            Ok(manager) => manager,
+            Err(error) => {
+                log::error(&format!("global shortcuts are off: {error}"));
+                return Self {
+                    _manager: None,
+                    bound: HashMap::new(),
+                };
+            }
+        };
+        let mut bound = HashMap::new();
+        for entry in wanted {
+            match manager.register(entry.hotkey) {
+                Ok(()) => {
+                    log::info(&format!("shortcut {} is ready", entry.keys));
+                    bound.insert(entry.hotkey.id(), entry);
+                }
+                Err(error) => {
+                    let text = format!("shortcut {}: cannot register: {error}", entry.keys);
+                    log::error(&text);
+                    say(&text);
+                }
+            }
+        }
+        Self {
+            _manager: Some(manager),
+            bound,
+        }
+    }
+
+    /// Does what the pressed shortcuts mean. `true` when something was applied (the menu may
+    /// have to change).
+    fn handle(&self, app: &App, say: &dyn Fn(&str)) -> bool {
+        let mut applied = false;
+        while let Ok(event) = GlobalHotKeyEvent::receiver().try_recv() {
+            if event.state != HotKeyState::Pressed {
+                continue;
+            }
+            let Some(entry) = self.bound.get(&event.id) else {
+                continue;
+            };
+            match app.press(&entry.command, entry.device.as_deref()) {
+                Ok(done) => {
+                    log::info(&format!("shortcut {}: {done}", entry.keys));
+                    say(&done);
+                    applied = true;
+                }
+                Err(why) => {
+                    let text = format!("shortcut {}: {why}", entry.keys);
+                    log::error(&text);
+                    say(&text);
+                }
+            }
+        }
+        applied
     }
 }
 

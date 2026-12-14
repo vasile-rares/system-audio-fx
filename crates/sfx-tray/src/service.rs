@@ -32,7 +32,7 @@ use sfx_ipc::{IpcError, SharedFile};
 use crate::devices::{Device, DeviceSource, NoDevices};
 use crate::files::write_atomic;
 use crate::presets::{PresetError, PresetStore};
-use crate::state::{Rule, RuleBase, TrayState};
+use crate::state::{Hotkey, Rule, RuleBase, TrayState};
 
 /// How long to watch a heartbeat before calling it frozen. The engine's control thread ticks
 /// about every 15 ms, so this sees two or three beats from a live one.
@@ -236,6 +236,11 @@ impl Service {
         rules
     }
 
+    /// The shortcuts of `tray.json` (D-62), as they are now.
+    pub fn hotkeys(&self) -> Vec<Hotkey> {
+        TrayState::load(&self.locations.tray).hotkeys
+    }
+
     /// The managed endpoints that are plugged in, by ID.
     pub fn managed_ids(&self) -> Vec<String> {
         self.devices.managed().into_iter().map(|d| d.id).collect()
@@ -435,7 +440,15 @@ impl Service {
             .into_iter()
             .map(|device| {
                 let own_config = self.locations.config_of(&device.id).is_file();
-                let rule = state.rule_base(&device.id).map(|base| base.preset.clone());
+                // Under a rule only while the file still holds what the rule wrote: a preset
+                // chosen by hand since then is the owner's.
+                let rule = state
+                    .rule_base(&device.id)
+                    .filter(|base| {
+                        fs::read_to_string(self.locations.config_of(&device.id))
+                            .is_ok_and(|text| text == base.written)
+                    })
+                    .map(|base| base.preset.clone());
                 let preset = own_config
                     .then(|| self.current_preset(&Target::from(device.clone()), &state))
                     .flatten();
@@ -1882,6 +1895,22 @@ mod tests {
         assert_eq!(fixture.text_of(HYPERX), CONFIG);
         fixture.service.end_rule(HYPERX);
         assert_eq!(fixture.text_of(HYPERX), "original");
+    }
+
+    #[test]
+    fn a_preset_chosen_by_hand_during_a_rule_is_no_longer_called_the_rule() {
+        let fixture = Fixture::new("b-label")
+            .with_config(CONFIG)
+            .with_preset("Loud", LOUD)
+            .with_preset("Mine", CONFIG)
+            .with_devices(&TWO, None);
+        fixture.service.begin_rule(HYPERX, "Loud");
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert_eq!(list.devices[0].rule.as_deref(), Some("Loud"));
+        let _: PresetApplied = fixture.result_for(HYPERX, "preset_apply", json!({"name": "Mine"}));
+        let list: DevicesResult = fixture.result("devices", Value::Null);
+        assert_eq!(list.devices[0].rule, None);
+        assert_eq!(list.devices[0].preset.as_deref(), Some("Mine"));
     }
 
     #[test]

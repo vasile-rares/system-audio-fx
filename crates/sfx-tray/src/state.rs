@@ -59,7 +59,22 @@ pub struct Rule {
     pub name: Option<String>,
 }
 
-/// What the tray remembers between runs. Rules per application join it in M4 step 5.
+/// A global keyboard shortcut (D-62), written by hand: `keys` like `Ctrl+Alt+1`, and exactly one
+/// of `preset` (apply that one) and `action` (`next` or `previous`: the next or previous good
+/// preset, in the order of the menu). It acts on `device` when given, else on the Windows
+/// default playback device (D-60).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Hotkey {
+    pub keys: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+/// What the tray remembers between runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TrayState {
@@ -67,6 +82,7 @@ pub struct TrayState {
     /// Per endpoint, by its GUID (or `default`).
     pub devices: BTreeMap<String, DeviceState>,
     pub rules: Vec<Rule>,
+    pub hotkeys: Vec<Hotkey>,
 }
 
 impl Default for TrayState {
@@ -75,6 +91,7 @@ impl Default for TrayState {
             version: STATE_VERSION,
             devices: BTreeMap::new(),
             rules: Vec::new(),
+            hotkeys: Vec::new(),
         }
     }
 }
@@ -181,6 +198,26 @@ mod tests {
         assert_eq!(TrayState::load(&path), state);
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains(r#""version": 1"#), "{text}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hotkeys_are_written_by_hand_and_kept_when_the_tray_saves() {
+        let dir = temp("hotkeys");
+        let path = dir.join("tray.json");
+        fs::write(
+            &path,
+            r#"{ "hotkeys": [ { "keys": "Ctrl+Alt+1", "preset": "Flat" },
+                              { "keys": "Ctrl+Alt+Right", "action": "next", "device": "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7" } ] }"#,
+        )
+        .unwrap();
+        let mut state = TrayState::load(&path);
+        assert_eq!(state.hotkeys.len(), 2);
+        assert_eq!(state.hotkeys[0].preset.as_deref(), Some("Flat"));
+        assert_eq!(state.hotkeys[1].action.as_deref(), Some("next"));
+        state.set_current_preset("a", "Flat");
+        state.save(&path).unwrap();
+        assert_eq!(TrayState::load(&path).hotkeys, state.hotkeys);
         let _ = fs::remove_dir_all(&dir);
     }
 

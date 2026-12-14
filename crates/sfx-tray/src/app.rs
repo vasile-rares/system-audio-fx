@@ -7,10 +7,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::Value;
+use sfx_ipc::paths::normalize_endpoint_id;
 use sfx_ipc::protocol::{DevicesResult, PresetParams, PresetsResult, Request, method};
 
 use crate::apprules::{Machine, Step, may_apply, wanted};
 use crate::autostart::Autostart;
+use crate::hotkeys::{self, Command};
 use crate::menu::{Action, DeviceMenu, MenuModel};
 use crate::service::{Locations, Service};
 use crate::sessions::{NoSessions, SessionSource};
@@ -54,6 +56,58 @@ impl App {
     pub fn with_sessions(mut self, sessions: Arc<dyn SessionSource>) -> Self {
         self.sessions = sessions;
         self
+    }
+
+    /// The shortcuts of `tray.json`.
+    pub fn hotkeys(&self) -> Vec<crate::state::Hotkey> {
+        self.service.hotkeys()
+    }
+
+    /// A shortcut was pressed (D-62): applies the preset it means to the device it names, or to
+    /// the Windows default one. The line says what happened, for a balloon and the log.
+    pub fn press(&self, command: &Command, device: Option<&str>) -> Result<String, String> {
+        let name = match command {
+            Command::Preset(name) => name.clone(),
+            Command::Next | Command::Previous => {
+                let presets = self.presets_of(device).presets;
+                let good: Vec<String> = presets
+                    .iter()
+                    .filter(|preset| preset.ok)
+                    .map(|preset| preset.name.clone())
+                    .collect();
+                let current = presets
+                    .iter()
+                    .find(|preset| preset.current)
+                    .map(|preset| preset.name.as_str());
+                hotkeys::cycle(&good, current, *command == Command::Next)
+                    .cloned()
+                    .ok_or("there is no preset to choose")?
+            }
+        };
+        self.perform(&Action::ApplyPreset {
+            device: device.map(str::to_string),
+            name: name.clone(),
+        })?;
+        Ok(match self.device_label(device) {
+            Some(label) => format!("{name} on {label}"),
+            None => name,
+        })
+    }
+
+    /// The name of the device a command with this `device` works on, when it is a known one.
+    fn device_label(&self, device: Option<&str>) -> Option<String> {
+        let listed = self
+            .call(None, method::DEVICES, Value::Null)
+            .ok()
+            .and_then(|result| serde_json::from_value::<DevicesResult>(result).ok())?
+            .devices;
+        let wanted = device.and_then(normalize_endpoint_id);
+        let found = match (&wanted, listed.as_slice()) {
+            (Some(id), _) => listed.iter().find(|d| &d.id == id),
+            (None, [only]) => Some(only),
+            (None, _) => listed.iter().find(|d| d.is_default),
+        };
+        found.map(|d| d.name.clone())
     }
 
     /// One look at the audio sessions (D-51, D-61): begins, switches and ends application rules.
@@ -179,6 +233,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::autostart::Autostart;
+    use crate::hotkeys::Command;
     use crate::menu::Presets;
     use crate::service::{Locations, Service};
     use std::fs;
@@ -438,6 +493,94 @@ mod tests {
         assert!(fixture.locations.config_of(HYPERX).exists());
         assert_eq!(second.tick(t0 + RETURN_DELAY).len(), 1);
         assert!(!fixture.locations.config_of(HYPERX).exists());
+    }
+
+    #[test]
+    fn a_shortcut_applies_its_preset_and_says_what_it_did() {
+        let fixture = Fixture::new("press");
+        fixture.preset("Loud", LOUD);
+        let said = fixture
+            .app
+            .press(&Command::Preset("Loud".into()), None)
+            .unwrap();
+        assert_eq!(said, "Loud");
+        assert_eq!(fs::read_to_string(&fixture.locations.config).unwrap(), LOUD);
+        let error = fixture
+            .app
+            .press(&Command::Preset("Gone".into()), None)
+            .unwrap_err();
+        assert!(error.contains("preset_not_found"), "{error}");
+    }
+
+    #[test]
+    fn next_and_previous_walk_the_good_presets_and_go_round() {
+        let fixture = Fixture::new("cycle");
+        fixture.preset("A-quiet", CONFIG);
+        fixture.preset("B-loud", LOUD);
+        fixture.preset("C-broken", "{ nope");
+        let press = |command: Command| fixture.app.press(&command, None).unwrap();
+        assert_eq!(press(Command::Next), "A-quiet");
+        assert_eq!(press(Command::Next), "B-loud");
+        assert_eq!(fs::read_to_string(&fixture.locations.config).unwrap(), LOUD);
+        assert_eq!(
+            press(Command::Next),
+            "A-quiet",
+            "round, the broken one is skipped"
+        );
+        assert_eq!(press(Command::Previous), "B-loud");
+        assert_eq!(press(Command::Previous), "A-quiet");
+    }
+
+    #[test]
+    fn next_without_any_preset_is_an_error() {
+        let fixture = Fixture::new("cycle-none");
+        let error = fixture.app.press(&Command::Next, None).unwrap_err();
+        assert!(error.contains("no preset"), "{error}");
+    }
+
+    #[test]
+    fn a_shortcut_names_its_device_or_uses_the_default_one() {
+        use crate::devices::{Device, FixedDevices};
+
+        const HYPERX: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+        const MONITOR: &str = "35393ece-fd95-4e26-a094-a91b634e9e10";
+        let mut fixture = Fixture::new("press-two");
+        fixture.preset("Loud", LOUD);
+        fixture.app = App::new(
+            Service::new(fixture.locations.clone())
+                .with_probe(Duration::from_millis(5))
+                .with_devices(Arc::new(FixedDevices {
+                    devices: vec![
+                        Device {
+                            id: HYPERX.into(),
+                            name: "HyperX Cloud 2".into(),
+                        },
+                        Device {
+                            id: MONITOR.into(),
+                            name: "VG248".into(),
+                        },
+                    ],
+                    default: Some(MONITOR.into()),
+                })),
+            fixture.locations.clone(),
+            Autostart::at(&fixture.key, "system-audio-fx"),
+            PathBuf::from(r"C:\x\sfx-tray.exe"),
+        );
+        let loud = Command::Preset("Loud".into());
+        let braces = format!("{{{}}}", HYPERX.to_uppercase());
+        assert_eq!(
+            fixture.app.press(&loud, Some(&braces)).unwrap(),
+            "Loud on HyperX Cloud 2"
+        );
+        assert!(fixture.locations.config_of(HYPERX).exists());
+        assert!(!fixture.locations.config_of(MONITOR).exists());
+        assert_eq!(fixture.app.press(&loud, None).unwrap(), "Loud on VG248");
+        assert!(fixture.locations.config_of(MONITOR).exists());
+        let error = fixture
+            .app
+            .press(&loud, Some("11111111-2222-3333-4444-555555555555"))
+            .unwrap_err();
+        assert!(error.contains("unknown_endpoint"), "{error}");
     }
 
     #[test]

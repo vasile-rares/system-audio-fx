@@ -873,6 +873,33 @@ first sound; it ended about 3-4 s after leaving the call and the old file (Bass 
 after about 5 s. Not run: two endpoints at once and two rules fighting for one endpoint (tests only;
 step 7).
 
+### D-62 · M4 step 6: global shortcuts from `tray.json`, balloons through `Shell_NotifyIconW`
+
+Chosen by the owner (recommended options): a shortcut does `preset <name>` or `next` / `previous`
+(the good presets in the order of the menu, going round; without a current preset `next` is the
+first and `previous` the last); it acts on the `device` it names, else on the Windows default
+device (D-60); written by hand in `tray.json` as `hotkeys: [{keys, preset | action, device?}]`
+(keys like `Ctrl+Alt+F9`, parsed by `global-hotkey`), read when the tray starts. Notifications:
+balloons through `Shell_NotifyIconW(NIM_MODIFY, NIF_INFO)` on the icon's own entry (Windows 11
+shows them as toasts), for the result of a shortcut (`Bass boost on HyperX Cloud 2`) and for
+errors (keys taken by another program, keys not understood, missing preset); not for the rules per
+application (a game would give one at every start and end of sound). `tray-icon` has no
+notification API and does not say which `uID` it gave the icon, so `notify::Balloons::find` tries
+ids 1..8 with an empty balloon and keeps the one Windows accepts; without one, balloons are off
+and the log still says everything. Defaults chosen by Claude, changeable: the same keys twice
+keep the first entry, an entry with neither or both of `preset` and `action` is refused with a
+line in the log and a balloon, the others still work. Rejected: WinRT toasts with an AUMID (more
+code and a probable Start-menu shortcut for an unpackaged program), `sfx-ctl hotkey` commands (the
+interface will do it), fixed keys in the code, `bypass` and `reset` actions (no bypass command in
+the service yet), a balloon for each rule begin/end.
+**Verified on the desktop (HyperX Cloud 2):** the icon had id 2 (found by the probe); four shortcuts
+registered; F10 (Flat), F9 (Bass boost), F12 (next) and F11 (previous) each applied the right
+preset, going round, and the APO loaded it within 10 ms; a balloon appeared for every press.
+Found in the run: `device list` still said `rule: Vocal` after a preset chosen by hand during the
+rule, because the `rule_base` lives until the rule ends; it now shows the rule only while the file
+still holds what the rule wrote (D-61). Not run: keys taken by another program and the balloon for
+an error (tests and the log only), a shortcut with a `device` (tests only; step 7).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

@@ -541,6 +541,24 @@ channels of a surround frame.
   (`.cloned().collect()` into a `BTreeSet<String>`): in C++ it is the "iterator invalidated by
   insert" bug, which Rust refuses to compile instead of crashing.
 
+## Callbacks you pass down, keys of a map, `_name` (M4 step 6)
+
+- **`&dyn Fn(&str)`** is a callback that only reads what it captured: `Shortcuts::register(app,
+  &say)` gets "something that says a text" and does not know it is a balloon. `Fn` can be called
+  many times and does not change its captures (`FnMut` may, `FnOnce` is called once). In C++ it is
+  a `const std::function<void(std::string_view)>&`, in C# an `Action<string>`. `&dyn` because a
+  closure has a type of its own that cannot be named.
+- **`HashMap<u32, Bound>`:** Windows tells us a shortcut was pressed by a number, and `bound.get(&id)`
+  gives the entry or `None`; a pressed key we did not register is skipped with `let Some(..) else
+  { continue }`, with no exception and no `null` to forget to check.
+- **`_manager: Option<GlobalHotKeyManager>`:** the manager gives the keys back when it is dropped, so
+  the struct must keep it alive even though nobody reads it. A name that starts with `_` tells the
+  compiler "unused on purpose"; it is a field that exists for its destructor, like a `lock_guard`
+  kept in a member in C++ or an `IDisposable` held by a field in C#.
+- **`.find(|&id| send(...))` over a range** (`1..=8`) tries ids in order and stops at the first that
+  works: `std::find_if` over `std::views::iota` in C++, `Enumerable.Range(1, 8).FirstOrDefault(...)`
+  in C#.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.
