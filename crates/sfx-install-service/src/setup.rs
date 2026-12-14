@@ -38,7 +38,7 @@ fn icacls(dir: &Path, args: &[&str]) -> Result<()> {
 /// right permissions. Safe to run again.
 pub fn prepare_folders() -> Result<()> {
     let root = paths::root();
-    let folders: [(PathBuf, Vec<String>); 5] = [
+    let folders: [(PathBuf, Vec<String>); 6] = [
         // The APO (LOCAL SERVICE) writes its log here.
         (root.join("logs"), grant(&[(LOCAL_SERVICE, "M")])),
         // The APO reads, the tray (a user) writes the configs.
@@ -53,6 +53,8 @@ pub fn prepare_folders() -> Result<()> {
         ),
         // What the install service manages: anybody may read, only administrators write.
         (paths::install_dir(), locked(&[(USERS, "R")])),
+        // What the service tells the tray (`install-status.json`): everybody reads (D-69).
+        (paths::state_dir(), locked(&[(USERS, "R")])),
         // Registry exports: administrators only.
         (paths::backup_dir(), locked(&[])),
     ];

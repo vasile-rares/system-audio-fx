@@ -11,6 +11,10 @@
 //! - `limiter`: at most 3 repairs in 10 minutes per device, then a conflict.
 //! - `fake`: an in-memory `System` for tests.
 //! - `layout`: where the DLL and its source copy live under `Program Files`.
+//! - `status`: `state\install-status.json`, what the service tells the tray.
+//! - `checker`: one look of the service: read, observe, repair, write the status.
+//! - `daemon`, `watcher`, `winservice`: the service loop, its waiting (`unsafe`) and the Windows
+//!   service glue (Windows only).
 //! - `report`: the text of `status`.
 //! - `audio`, `setup`: stopping the audio service, folders and permissions (Windows only).
 //! - `winsys`: the real `System` on the registry and the file system (Windows only).
@@ -19,7 +23,10 @@
 
 #[cfg(windows)]
 pub mod audio;
+pub mod checker;
 pub mod config;
+#[cfg(windows)]
+pub mod daemon;
 pub mod device;
 pub mod fake;
 pub mod layout;
@@ -29,7 +36,12 @@ pub mod report;
 #[cfg(windows)]
 pub mod setup;
 pub mod slot;
+pub mod status;
 pub mod system;
+#[cfg(windows)]
+pub mod watcher;
+#[cfg(windows)]
+pub mod winservice;
 #[cfg(windows)]
 pub mod winsys;
 

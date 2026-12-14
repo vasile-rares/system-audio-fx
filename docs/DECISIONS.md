@@ -1034,6 +1034,39 @@ the VG248; the new `audiodg` locked the APO on the HyperX; `install\` has the in
 `backup\` refuses a normal user. Not run for real yet: `update`, `uninstall`, `device remove` and
 `device repair` (covered by tests; `repair` is exercised for real in steps 4 and 6).
 
+### D-69 · M5 step 4: the service loop, the status file and what is left for later
+**Loop (`daemon`, `checker`):** a look at the start, then after every change under
+`MMDevices\Audio\Render` (`RegNotifyChangeKeyValue`, subtree, a debounce of 2 s, re-armed before the
+look) and every 5 minutes; each look is `Checker::check`: read `install.json` (a broken file keeps
+the last good list and is said once), `observe`, `plan`, `Plan::limit`, `apply`, then the status.
+The service's own writes wake it once more; that look finds everything fine and costs a few
+reads, so there is no filter for "our own writes" (it would need the writer's identity). **Status
+file** `state\install-status.json` (`StatusFile`, version 1): `events` grows by one when a device or
+the files changed in any way (also `repaired` back to `ok`), `updated` is refreshed at least every
+60 s so a stale file means a dead service, and each device keeps `repaired_at` after it is `ok`
+again, because a repair shows as `repaired` for only the 2 s until the echo look: **the tray must
+react to `events` and `repaired_at`, not to the word `repaired`.** The counter continues from an
+existing file after a restart. **Windows service** `SfxInstallService` (`windows-service`): LocalSystem,
+automatic start, restart after a crash (5, 30, 60 s), runs `bin\sfx-install-service.exe run`; `install`
+stops it, copies this program to `bin\`, creates or corrects the service and starts it; `uninstall`
+removes it first so that it does not repair what is being taken away. The only new `unsafe` is
+`watcher` (an event, the registry notification and one `WaitForMultipleObjects`, 2 tests against
+the real registry). `run --console` runs the same loop in a terminal (Ctrl+C), for debugging;
+`simulate-driver-update <guid>` removes our values from a device. The file logger moved from the
+tray to `sfx-ipc::log` (like `write_atomic`), the service logs to `logs\install-service.log`.
+**Not done, on purpose (deviation from D-64):** the service does **not** restart `audiosrv` after a
+repair. The spike (D-66) showed that a running graph ignores a value written under it, but not what
+Windows does after a real driver update (rebuilds the graph by itself, or not), and the check "no
+audio session is active" needs COM in a service; both are measured in step 6 and the restart is
+added then, with data. Until then a graph that already runs takes the repair after `device repair
+--restart-audio` or any restart of the audio service. Rejected: restarting after every repair (cuts
+a film), ignoring our own writes by timing (fragile), polling only.
+**Verified on the desktop (elevated, real service):** `update` (audio restarted once), `install`
+(service created and started), `status` shows `Service Running`; the first look wrote the status
+(`events` 1); `simulate-driver-update` on the HyperX was repaired 2.3 s later (`repaired the efx slot
+of c9e83f64-...` in the log, `repaired_at` set, `events` 3 after the echo look), twice in a row. Not
+run yet: a conflict (four simulations in 10 minutes), a crash restart of the service, `uninstall`.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

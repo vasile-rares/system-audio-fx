@@ -3,12 +3,16 @@
 //! ```text
 //! C:\Program Files\system-audio-fx\sfx_apo.dll        the DLL that `audiodg` loads (registered path)
 //! C:\Program Files\system-audio-fx\bin\sfx_apo.dll    the source copy the service restores from
+//! C:\Program Files\system-audio-fx\bin\sfx-install-service.exe   what the Windows service runs
 //! ```
 
 use std::path::{Path, PathBuf};
 
 /// The DLL's file name; the same one the old scripts used.
 pub const DLL_NAME: &str = "sfx_apo.dll";
+
+/// This program's file name; the service runs from `bin\` (D-69).
+pub const EXE_NAME: &str = "sfx-install-service.exe";
 
 #[derive(Debug, Clone)]
 pub struct Layout {
@@ -39,6 +43,11 @@ impl Layout {
 
     pub fn bin_dir(&self) -> PathBuf {
         self.dir.join("bin")
+    }
+
+    /// The program the Windows service runs.
+    pub fn exe(&self) -> PathBuf {
+        self.bin_dir().join(EXE_NAME)
     }
 
     /// The copy kept for repairs; `install` and `update` write it first.

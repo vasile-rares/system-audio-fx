@@ -4,18 +4,22 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use sfx_install_service::audio;
 use sfx_install_service::config::InstallConfig;
+use sfx_install_service::daemon::{self, Sink};
 use sfx_install_service::device::{AddOptions, add_device, remove_device};
 use sfx_install_service::layout::DLL_NAME;
 use sfx_install_service::plan::{apply, plan};
 use sfx_install_service::report::{describe_registration, format_status};
 use sfx_install_service::setup;
-use sfx_install_service::slot::Slot;
+use sfx_install_service::slot::{Slot, SlotValues};
 use sfx_install_service::system::{ClassState, DllState, System, observe};
+use sfx_install_service::watcher::Event;
+use sfx_install_service::winservice;
 use sfx_install_service::winsys::WindowsSystem;
 use sfx_ipc::paths;
 
@@ -44,6 +48,17 @@ enum Command {
     Uninstall,
     /// Show what is installed and how each managed device stands.
     Status,
+    /// The service loop. The service manager starts it as `run`; in a terminal use `--console`.
+    Run {
+        /// Run in this terminal until Ctrl+C instead of as a Windows service.
+        #[arg(long)]
+        console: bool,
+        /// Log why each look happened.
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// Remove our values from a managed device the way a driver update does, to see the repair.
+    SimulateDriverUpdate { id: String },
     /// Endpoints and the devices we manage.
     Device {
         #[command(subcommand)]
@@ -110,6 +125,8 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Update { dll } => update(&dll),
         Command::Uninstall => uninstall(),
         Command::Status => status(),
+        Command::Run { console, verbose } => run_service(console, verbose),
+        Command::SimulateDriverUpdate { id } => simulate_driver_update(&id),
         Command::Device { action } => match action {
             DeviceCommand::List { all } => device_list(all),
             DeviceCommand::Add {
@@ -174,6 +191,18 @@ fn install(dll: Option<PathBuf>) -> Result<()> {
     system.write_com_class()?;
     system.write_apo_class()?;
     println!("COM class and APO description written.");
+
+    // A running service holds its program, so it stops first and starts again with the new one.
+    winservice::stop()?;
+    let exe = std::env::current_exe()?;
+    if exe != layout.exe() {
+        fs::copy(&exe, layout.exe()).context("cannot copy this program to the install folder")?;
+    }
+    winservice::install(&layout)?;
+    println!(
+        "Service {} installed and started.",
+        winservice::SERVICE_NAME
+    );
     println!("Next: `device list`, then `device add <guid>`.");
     Ok(())
 }
@@ -195,6 +224,9 @@ fn update(dll: &std::path::Path) -> Result<()> {
 }
 
 fn uninstall() -> Result<()> {
+    // First, so that it does not repair what is being taken away.
+    winservice::remove()?;
+    println!("Service removed.");
     let mut config = load_config()?;
     let mut system = WindowsSystem::machine();
     let ids: Vec<String> = config.devices.iter().map(|d| d.id.clone()).collect();
@@ -243,10 +275,49 @@ fn status() -> Result<()> {
     let system = WindowsSystem::machine();
     let observed = observe(&system, &config)?;
     let plan = plan(&config, &observed);
+    let service = match winservice::state() {
+        Some(state) => format!("{state:?}"),
+        None => "not installed".to_string(),
+    };
+    println!("Service       {service}");
     print!(
         "{}",
         format_status(&observed, &plan, &endpoint_names(&system))
     );
+    Ok(())
+}
+
+fn run_service(console: bool, verbose: bool) -> Result<()> {
+    if !console {
+        return winservice::dispatch();
+    }
+    let stop = Arc::new(Event::new()?);
+    let for_handler = Arc::clone(&stop);
+    ctrlc::set_handler(move || for_handler.set()).context("cannot listen for Ctrl+C")?;
+    println!("Running in this terminal; Ctrl+C stops it.");
+    daemon::run(&stop, &Sink::new(true), verbose)
+}
+
+fn simulate_driver_update(id: &str) -> Result<()> {
+    let id = paths::normalize_endpoint_id(id)
+        .with_context(|| format!("{id:?} is not an endpoint GUID"))?;
+    let config = load_config()?;
+    let device = config
+        .device(&id)
+        .with_context(|| format!("{id} is not managed"))?;
+    let mut system = WindowsSystem::machine();
+    if !system.read_slot(&id, device.slot)?.holds_our_apo() {
+        bail!(
+            "our APO is not in the {} slot of {id}: nothing to remove",
+            device.slot
+        );
+    }
+    system.write_slot(&id, device.slot, &SlotValues::default())?;
+    println!(
+        "Removed our values from the {} slot of {id}, as a driver update would.",
+        device.slot
+    );
+    println!("The service should put them back within a few seconds (`status` shows it).");
     Ok(())
 }
 

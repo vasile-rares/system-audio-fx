@@ -76,6 +76,18 @@ pub fn install_path() -> PathBuf {
     install_dir().join("install.json")
 }
 
+/// `%ProgramData%\system-audio-fx\state`: what the install service tells the others. Only
+/// administrators and SYSTEM write in it; everybody reads (D-69).
+pub fn state_dir() -> PathBuf {
+    root().join("state")
+}
+
+/// `state\install-status.json`: how every managed device stands, written by the install service
+/// and read by the tray.
+pub fn install_status_path() -> PathBuf {
+    state_dir().join("install-status.json")
+}
+
 /// `%ProgramData%\system-audio-fx\backup`: registry exports made before a device is changed.
 pub fn backup_dir() -> PathBuf {
     root().join("backup")
@@ -99,6 +111,7 @@ mod tests {
         assert!(tray_path().ends_with(r"system-audio-fx\tray.json"));
         assert!(install_path().ends_with(r"system-audio-fx\install\install.json"));
         assert!(backup_dir().ends_with(r"system-audio-fx\backup"));
+        assert!(install_status_path().ends_with(r"system-audio-fx\state\install-status.json"));
     }
 
     #[test]

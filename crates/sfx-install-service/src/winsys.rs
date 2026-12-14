@@ -8,7 +8,7 @@ use std::io;
 use std::path::Path;
 
 use winreg::RegKey;
-use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE};
+use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE};
 
 use crate::layout::Layout;
 use crate::slot::{APO_CLSID, Slot, SlotValues};
@@ -100,6 +100,12 @@ impl WindowsSystem {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(error("open FxProperties", &e)),
         }
+    }
+
+    /// The `Render` key opened for change notifications (the service watches its whole subtree).
+    pub fn render_key_for_watch(&self) -> io::Result<RegKey> {
+        self.root
+            .open_subkey_with_flags(self.render_path(), KEY_NOTIFY)
     }
 
     /// The `reg.exe` form of an endpoint's `FxProperties` key, for the backup export. Only for the

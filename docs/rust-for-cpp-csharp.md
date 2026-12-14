@@ -625,6 +625,33 @@ channels of a surround frame.
   keeps the value only if the test passes, so an empty string in the registry becomes "no value"
   in one step.
 
+## A Windows service and the small `unsafe` core (M5 step 4)
+
+- **`unsafe` kept to one file:** `watcher.rs` is the only place that touches kernel objects: it makes
+  an event, asks for a registry notification and waits. Everything it knows is given back as a
+  `Wake` (`Stop`, `Registry`, `Timeout`), a plain enum, so the loop above it is safe code and the
+  `unsafe` has one job per block, each with a `SAFETY:` comment saying why the call is sound. It
+  is the same split as `com.rs` in the APO: the dangerous part is thin and tested alone (here
+  against the real registry, in a scratch key).
+- **A handle that cleans itself:** `Event` holds a `HANDLE` and calls `CloseHandle` in `Drop`, so every
+  exit, including `?` and a panic, closes it. It is `std::unique_ptr` with a custom deleter in C++
+  and `SafeHandle` in C#. `unsafe impl Send for Event {}` is the promise to the compiler that the
+  handle may be used from another thread (the service control handler sets the stop event from a
+  thread of its own); the compiler cannot know that about a raw pointer, so we say it.
+- **`Arc<Event>` for a callback:** `service_control_handler::register(name, move |control| ..)` takes a
+  closure that outlives the function, so it needs its own owner of the event: `Arc::clone` gives
+  the closure one and the loop keeps the other, like a `shared_ptr` captured by value.
+- **A macro that writes the C entry point:** `define_windows_service!(ffi_service_main, service_main)`
+  generates the `extern "system"` function the service manager calls and hands the arguments to
+  our safe `service_main`; the FFI shim is generated, not written by hand.
+- **`if let ... && let ...` (let chains, edition 2024):** `else if let Some(watch) = &watch && let Err(e) =
+  watch.arm()` unpacks two things in one condition; before 2024 it needed two nested `if let`.
+- **A pure `check` returning log lines:** `Checker::check` does not log, it returns `Vec<LogLine>`; the
+  loop writes them. The decision "what is worth saying" is therefore tested by reading a vector,
+  with no logger to replace.
+- **`ctrlc::set_handler(move || ..)`** is a Ctrl+C handler as a closure; it runs on its own thread,
+  which is why it only sets the stop event and returns.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.
