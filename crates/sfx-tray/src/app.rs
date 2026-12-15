@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::Value;
-use sfx_ipc::install_status::StatusFile;
+use sfx_ipc::install_status::{Moved, StatusFile};
 use sfx_ipc::paths::normalize_endpoint_id;
 use sfx_ipc::protocol::{DevicesResult, PresetParams, PresetsResult, Request, method};
 
@@ -46,6 +46,8 @@ pub struct App {
     rules: Mutex<Option<Machine>>,
     /// What the install service's status file said last (D-70).
     install: Mutex<InstallWatch>,
+    /// The re-adoptions already applied to `tray.json` (D-71).
+    moves_applied: Mutex<Vec<Moved>>,
 }
 
 impl App {
@@ -60,6 +62,7 @@ impl App {
             sessions: Arc::new(NoSessions),
             rules: Mutex::new(None),
             install: Mutex::new(InstallWatch::default()),
+            moves_applied: Mutex::new(Vec::new()),
         }
     }
 
@@ -164,6 +167,9 @@ impl App {
         let status = std::fs::read_to_string(&self.locations.install_status)
             .ok()
             .and_then(|text| StatusFile::parse(&text));
+        if let Some(status) = &status {
+            self.apply_moves(&status.moved);
+        }
         let Ok(mut watch) = self.install.lock() else {
             return Vec::new();
         };
@@ -179,6 +185,20 @@ impl App {
                 .unwrap_or_else(|| id.chars().take(8).collect())
         };
         notices.iter().map(|notice| notice.text(&name)).collect()
+    }
+
+    /// Moves what `tray.json` holds for a device that the install service followed to a new
+    /// endpoint (D-71). Each entry is applied once per run; applying it again would change nothing.
+    fn apply_moves(&self, moved: &[Moved]) {
+        let Ok(mut applied) = self.moves_applied.lock() else {
+            return;
+        };
+        for entry in moved {
+            if !applied.contains(entry) {
+                self.service.endpoint_moved(&entry.from, &entry.to);
+                applied.push(entry.clone());
+            }
+        }
     }
 
     /// The managed endpoints by GUID, with the names the menu uses.
@@ -697,6 +717,8 @@ mod tests {
                 version: VERSION,
                 events,
                 updated: 1000,
+                moved: Vec::new(),
+                audio_restarted: None,
                 files: FilesStatus::Ok,
                 devices: vec![DeviceStatus {
                     id: HYPERX.into(),
@@ -724,6 +746,39 @@ mod tests {
             fixture.app.install_notices(1008).is_empty(),
             "unreadable is silence"
         );
+    }
+
+    #[test]
+    fn a_followed_device_moves_its_tray_settings_once() {
+        use crate::state::TrayState;
+        use sfx_ipc::install_status::{FilesStatus, Moved, VERSION};
+        const HYPERX: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+        const NEW: &str = "dfd03a1c-77cf-433c-beb7-d1432d5f06bb";
+        let fixture = Fixture::new("moved");
+        let mut state = TrayState::default();
+        state.set_current_preset(HYPERX, "Flat");
+        fs::create_dir_all(fixture.locations.tray.parent().unwrap()).unwrap();
+        state.save(&fixture.locations.tray).unwrap();
+        fs::create_dir_all(fixture.locations.install_status.parent().unwrap()).unwrap();
+        let status = StatusFile {
+            version: VERSION,
+            events: 5,
+            updated: 1000,
+            files: FilesStatus::Ok,
+            devices: Vec::new(),
+            moved: vec![Moved {
+                from: HYPERX.into(),
+                to: NEW.into(),
+                at: 990,
+            }],
+            audio_restarted: None,
+        };
+        fs::write(&fixture.locations.install_status, status.to_json()).unwrap();
+
+        fixture.app.install_notices(1001);
+        let after = TrayState::load(&fixture.locations.tray);
+        assert_eq!(after.current_preset(NEW), Some("Flat"));
+        assert_eq!(after.current_preset(HYPERX), None);
     }
 
     #[test]

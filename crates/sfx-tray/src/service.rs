@@ -193,6 +193,15 @@ impl Service {
         outcome.unwrap_or_else(|(code, message)| Response::failure(Some(id), code, &message))
     }
 
+    /// The install service followed a device to a new endpoint: moves what `tray.json` holds for
+    /// the old GUID to the new one (D-71). Safe to repeat.
+    pub fn endpoint_moved(&self, from: &str, to: &str) {
+        let mut state = TrayState::load(&self.locations.tray);
+        if state.move_endpoint(from, to) {
+            let _ = state.save(&self.locations.tray);
+        }
+    }
+
     /// Applies the rules of `tray.json` that can be applied now: the endpoint is managed (our
     /// APO is on it and it is plugged in), it has no config file of its own yet, and the preset
     /// is good. A rule is a starting point, not a law (D-60). One line per rule, for the log.

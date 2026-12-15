@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::config::InstallConfig;
+use crate::config::{Identity, InstallConfig};
 use crate::slot::{Slot, SlotValues};
 
 /// A read or a write on the machine failed. The text is for the log and the status file.
@@ -37,6 +37,11 @@ pub enum DllState {
 pub trait System {
     /// The endpoint's key is in `MMDevices\Audio\Render`, plugged in or not.
     fn endpoint_exists(&self, id: &str) -> Result<bool, SystemError>;
+    /// Every render endpoint key (plugged in or not), as lowercase GUIDs without braces.
+    fn render_endpoints(&self) -> Result<Vec<String>, SystemError>;
+    /// What identifies the hardware behind the endpoint across driver updates; `None` when
+    /// Windows did not record an adapter for it (D-71).
+    fn identity(&self, id: &str) -> Result<Option<Identity>, SystemError>;
     /// The two values of one slot of the endpoint's `FxProperties`.
     fn read_slot(&self, id: &str, slot: Slot) -> Result<SlotValues, SystemError>;
     /// Makes the slot hold exactly `values`: a `None` removes that value.
@@ -51,6 +56,9 @@ pub trait System {
     fn dll(&self) -> Result<DllState, SystemError>;
     /// Copies the source copy of the DLL over the installed one.
     fn restore_dll(&mut self) -> Result<(), SystemError>;
+    /// Restarts the Windows Audio service, so that the graphs are built again and take what was
+    /// repaired (D-66, D-72). The sound stops for a few seconds.
+    fn restart_audio(&mut self) -> Result<(), SystemError>;
 }
 
 /// What one managed device looks like right now.

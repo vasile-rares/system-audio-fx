@@ -671,6 +671,34 @@ channels of a surround frame.
 - **A pure function with a passed-in clock:** `look(status, now)` takes the time as an argument,
   so the "stale after 15 minutes" tests just pass bigger numbers; nothing sleeps.
 
+## Matching with iterators, a message through a file (M5 step 6)
+
+- **`..before.clone()` in a struct literal:** `Device { id: new, identity, ..before.clone() }` is
+  "a copy of `before` with these two fields changed" (C# `with` on a record). The `..` source must
+  be an owned value, hence the `clone()`; without it the fields would be *moved* out of `before`.
+- **Chaining two kinds of `&mut` iterators:** `rules.iter_mut().map(|r| &mut r.device)` and the
+  same for hotkeys give iterators of `&mut Option<String>`, which `.chain(..)` joins into one loop
+  that edits both lists. In C# this would be two loops or a shared interface.
+- **`let ... && let ...` chains in `if`:** `if x.is_none() && let Some(s) = map.remove(k) { .. }`
+  tests and unpacks in one condition (edition 2024), instead of nested `if let`.
+- **Every file has one writer:** the service writes `install.json` and the status file, the tray
+  writes `tray.json`. When a fact must cross (the device has a new GUID), it travels as data in the
+  writer's file (`moved`) and the other side acts on it in an idempotent way (a second run changes
+  nothing). It is the same idea as an event log with a consumer that remembers what it applied.
+- **Tests that share a folder name:** two tests that build their temp folder from the same name
+  delete each other's files when they run in parallel (cargo runs tests on several threads). Give
+  each fixture a unique name.
+- **A policy as a small pure type (M5 step 6, `restart.rs`):** `AudioRestart` holds a flag and the
+  times of past tries; `poll(now)` returns an `enum Decision` (`Nothing`, `Restart`, `Wait`,
+  `Limited`) and the caller does the side effect. The clock is a parameter, so the tests walk through
+  minutes without sleeping. In C# it would be a class with an injected `IClock`; here a `u64` is enough.
+- **`Vec::retain` and `saturating_sub`:** `tried.retain(|&at| now.saturating_sub(at) < WINDOW)` drops
+  the old entries in place (C# `RemoveAll` with the opposite condition); `saturating_sub` stops at 0
+  instead of wrapping when the clock goes back, which an unsigned subtraction would otherwise do
+  (panic in debug, a huge number in release).
+- **`let Some(x) = opt else { return };`:** unpacks or leaves the function in one line, like a C#
+  guard clause `if (opt is not { } x) return;`.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

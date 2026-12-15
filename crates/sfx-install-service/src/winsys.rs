@@ -10,6 +10,7 @@ use std::path::Path;
 use winreg::RegKey;
 use winreg::enums::{HKEY_LOCAL_MACHINE, KEY_NOTIFY, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE};
 
+use crate::config::Identity;
 use crate::layout::Layout;
 use crate::slot::{APO_CLSID, Slot, SlotValues};
 use crate::system::{ClassState, DllState, System, SystemError};
@@ -21,6 +22,9 @@ const CLASSES: &str = r"SOFTWARE\Classes";
 /// exists (as 1) only while "Audio enhancements" is off.
 const ENHANCEMENTS_OFF_VALUE: &str = "{1da5d803-d492-4edd-8c23-e0c0ffee7f0e},5";
 const NAME_VALUE: &str = "{a45c254e-df1c-4efd-8020-67d146a850e0},2";
+/// The device instance of the adapter behind an endpoint (`{1}.USB\VID_..&PID_..\...`); it is
+/// the same for every endpoint of one adapter and survives a driver update (D-71).
+const ADAPTER_VALUE: &str = "{b3f8fa53-0004-438e-9003-51a46e139bfc},2";
 
 const APO_NAME: &str = "System Audio FX";
 const APO_COPYRIGHT: &str = "System Audio FX contributors";
@@ -191,6 +195,43 @@ impl System for WindowsSystem {
             .root
             .open_subkey_with_flags(self.endpoint_path(id), KEY_QUERY_VALUE);
         Ok(optional(opened, "open the endpoint")?.is_some())
+    }
+
+    fn render_endpoints(&self) -> Result<Vec<String>, SystemError> {
+        let render = match self
+            .root
+            .open_subkey_with_flags(self.render_path(), KEY_READ)
+        {
+            Ok(key) => key,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(error("open the render endpoints", &e)),
+        };
+        Ok(render
+            .enum_keys()
+            .flatten()
+            .filter_map(|name| sfx_ipc::paths::normalize_endpoint_id(&name))
+            .collect())
+    }
+
+    fn identity(&self, id: &str) -> Result<Option<Identity>, SystemError> {
+        let path = format!("{}\\Properties", self.endpoint_path(id));
+        let Some(properties) = optional(
+            self.root.open_subkey_with_flags(path, KEY_QUERY_VALUE),
+            "open the endpoint's properties",
+        )?
+        else {
+            return Ok(None);
+        };
+        let text = |name: &str| -> Result<Option<String>, SystemError> {
+            optional(properties.get_value::<String, _>(name), "read a property")
+        };
+        let Some(adapter) = text(ADAPTER_VALUE)? else {
+            return Ok(None);
+        };
+        Ok(Some(Identity {
+            adapter,
+            name: text(NAME_VALUE)?.unwrap_or_default(),
+        }))
     }
 
     fn read_slot(&self, id: &str, slot: Slot) -> Result<SlotValues, SystemError> {
@@ -376,6 +417,10 @@ impl System for WindowsSystem {
             .map(|_| ())
             .map_err(|e| error("copy the DLL (is it loaded by the audio engine?)", &e))
     }
+
+    fn restart_audio(&mut self) -> Result<(), SystemError> {
+        crate::audio::restart_quietly().map_err(|e| SystemError(format!("{e:#}")))
+    }
 }
 
 fn same_path(text: &str, path: &Path) -> bool {
@@ -387,7 +432,7 @@ enum Wanted {
     Number(u32),
 }
 
-/// What `register-apo.ps1` wrote under `AudioProcessingObjects\{clsid}`.
+/// What the old registration script wrote under `AudioProcessingObjects\{clsid}`.
 fn apo_values() -> [(&'static str, Wanted); 12] {
     [
         ("FriendlyName", Wanted::Text(APO_NAME)),
@@ -519,6 +564,46 @@ mod tests {
                 .endpoint_exists("00000000-0000-0000-0000-000000000000")
                 .unwrap()
         );
+    }
+
+    #[test]
+    fn the_identity_is_the_adapter_and_the_name_and_the_endpoints_are_listed() {
+        const OTHER: &str = "35393ece-fd95-4e26-a094-a91b634e9e10";
+        let scratch = Scratch::new("identity");
+        scratch.add_endpoint(ID, "HyperX Cloud 2", 1);
+        scratch.add_endpoint(OTHER, "Speakers", 1);
+        let adapter = r"{1}.USB\VID_0951&PID_16A4&MI_00\7&3321D09B&0&0000";
+        let key = scratch
+            .root()
+            .open_subkey_with_flags(
+                format!("{}\\Properties", scratch.system.endpoint_path(ID)),
+                KEY_SET_VALUE,
+            )
+            .unwrap();
+        key.set_value(ADAPTER_VALUE, &adapter).unwrap();
+
+        assert_eq!(
+            scratch.system.identity(ID).unwrap(),
+            Some(Identity {
+                adapter: adapter.to_string(),
+                name: "HyperX Cloud 2".to_string()
+            })
+        );
+        assert_eq!(
+            scratch.system.identity(OTHER).unwrap(),
+            None,
+            "no adapter recorded"
+        );
+        assert_eq!(
+            scratch
+                .system
+                .identity("00000000-0000-0000-0000-000000000000")
+                .unwrap(),
+            None
+        );
+        let mut listed = scratch.system.render_endpoints().unwrap();
+        listed.sort();
+        assert_eq!(listed, [OTHER.to_string(), ID.to_string()]);
     }
 
     #[test]

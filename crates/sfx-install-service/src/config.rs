@@ -7,6 +7,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 use sfx_ipc::files::write_atomic;
+use sfx_ipc::install_status::Moved;
 use sfx_ipc::paths::normalize_endpoint_id;
 
 use crate::slot::{Slot, SlotValues};
@@ -28,6 +29,14 @@ pub enum ConfigError {
     Io(#[from] io::Error),
 }
 
+/// What stays the same about a device when a driver update gives it a new endpoint GUID (D-71):
+/// the adapter it hangs on and its name among that adapter's endpoints ("Speakers", "Headphones").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub adapter: String,
+    pub name: String,
+}
+
 /// One managed device.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Device {
@@ -39,6 +48,9 @@ pub struct Device {
     pub replace: bool,
     /// What the slot held before we took it; `device remove` puts it back.
     pub original: SlotValues,
+    /// Filled in by `device add` or by the first look at the device; absent in older files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity: Option<Identity>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,13 +58,22 @@ pub struct InstallConfig {
     pub version: u32,
     #[serde(default)]
     pub devices: Vec<Device>,
+    /// Devices that were followed to a new endpoint, oldest first; the service copies the recent
+    /// ones into the status file for the tray (D-71).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved: Vec<Moved>,
 }
+
+/// How long a re-adoption is kept, for a tray that was not running when it happened.
+const MOVED_KEEP_SECS: u64 = 7 * 24 * 3600;
+const MOVED_KEEP_MAX: usize = 10;
 
 impl Default for InstallConfig {
     fn default() -> Self {
         Self {
             version: VERSION,
             devices: Vec::new(),
+            moved: Vec::new(),
         }
     }
 }
@@ -95,6 +116,28 @@ impl InstallConfig {
         Ok(write_atomic(path, &self.to_json())?)
     }
 
+    /// Remembers a re-adoption and forgets the old ones. `now` is unix seconds.
+    pub fn record_move(&mut self, from: &str, to: &str, now: u64) {
+        self.moved.push(Moved {
+            from: from.to_string(),
+            to: to.to_string(),
+            at: now,
+        });
+        self.prune_moved(now);
+    }
+
+    /// Drops re-adoptions older than a week and all but the last ten. `true` if it dropped any.
+    pub fn prune_moved(&mut self, now: u64) -> bool {
+        let before = self.moved.len();
+        self.moved
+            .retain(|m| now.saturating_sub(m.at) < MOVED_KEEP_SECS);
+        if self.moved.len() > MOVED_KEEP_MAX {
+            let extra = self.moved.len() - MOVED_KEEP_MAX;
+            self.moved.drain(..extra);
+        }
+        self.moved.len() != before
+    }
+
     pub fn device(&self, id: &str) -> Option<&Device> {
         self.devices.iter().find(|d| d.id == id)
     }
@@ -112,6 +155,7 @@ mod tests {
             slot: Slot::Efx,
             replace: false,
             original: SlotValues::default(),
+            identity: None,
         }
     }
 
@@ -119,6 +163,7 @@ mod tests {
     fn a_config_survives_json() {
         let config = InstallConfig {
             version: VERSION,
+            moved: Vec::new(),
             devices: vec![Device {
                 replace: true,
                 original: SlotValues {
@@ -165,6 +210,7 @@ mod tests {
     fn a_device_listed_twice_is_refused() {
         let config = InstallConfig {
             version: VERSION,
+            moved: Vec::new(),
             devices: vec![device(ID), device(&ID.to_uppercase())],
         };
         assert!(matches!(
@@ -190,6 +236,7 @@ mod tests {
 
         let config = InstallConfig {
             version: VERSION,
+            moved: Vec::new(),
             devices: vec![device(ID)],
         };
         config.save(&path).unwrap();

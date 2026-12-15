@@ -1,6 +1,6 @@
 //! The loop of the service (D-64): look once at the start, then again after every change under
 //! `MMDevices\Audio\Render` (a debounce of 2 s after the first one) and, whatever happens, every
-//! 5 minutes.
+//! 5 minutes (every 5 seconds while a restart of the audio service is owed, D-72).
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -14,6 +14,8 @@ use crate::winsys::WindowsSystem;
 
 const CHECK_INTERVAL_MS: u32 = 5 * 60 * 1000;
 const DEBOUNCE_MS: u32 = 2000;
+/// While a restart of the audio service is held back (cooldown or limit), look this often.
+const RESTART_POLL_MS: u32 = 5000;
 const MAX_LOG_BYTES: u64 = 512 * 1024;
 
 /// Where the service's lines go: `logs\install-service.log`, and the console too when it runs in
@@ -60,7 +62,13 @@ pub fn run(stop: &Event, sink: &Sink, verbose: bool) -> Result<()> {
             None
         }
     };
-    let mut checker = Checker::new(system, paths::install_path(), paths::install_status_path());
+    let mut checker = Checker::new(
+        system,
+        paths::install_path(),
+        paths::install_status_path(),
+        paths::config_dir(),
+    )
+    .with_run_dir(paths::run_dir());
     sink.line(Level::Info, "the install service started");
 
     let mut wake = Wake::Timeout;
@@ -72,7 +80,12 @@ pub fn run(stop: &Event, sink: &Sink, verbose: bool) -> Result<()> {
             sink.line(line.level, &line.text);
         }
 
-        wake = wait(stop, watch.as_ref(), CHECK_INTERVAL_MS);
+        let timeout = if checker.restart_pending() {
+            RESTART_POLL_MS
+        } else {
+            CHECK_INTERVAL_MS
+        };
+        wake = wait(stop, watch.as_ref(), timeout);
         if wake == Wake::Registry {
             if sleep_or_stop(stop, DEBOUNCE_MS) {
                 wake = Wake::Stop;

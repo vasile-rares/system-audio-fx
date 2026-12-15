@@ -191,6 +191,7 @@ mod tests {
     fn config(devices: &[(&str, Slot, bool)]) -> InstallConfig {
         InstallConfig {
             version: VERSION,
+            moved: Vec::new(),
             devices: devices
                 .iter()
                 .map(|(id, slot, replace)| Device {
@@ -198,6 +199,7 @@ mod tests {
                     slot: *slot,
                     replace: *replace,
                     original: SlotValues::default(),
+                    identity: None,
                 })
                 .collect(),
         }

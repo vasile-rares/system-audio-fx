@@ -6,6 +6,7 @@ use std::io;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
+use sfx_ipc::paths::normalize_endpoint_id;
 
 use crate::files::write_atomic;
 
@@ -134,6 +135,29 @@ impl TrayState {
         if let Some(device) = self.devices.get_mut(endpoint) {
             device.rule_base = None;
         }
+    }
+
+    /// The install service followed a device to a new endpoint GUID (D-71): what is filed under
+    /// `from` (the remembered preset, the rule in force, the rules and shortcuts that name it)
+    /// moves to `to`. Doing it again changes nothing. `true` if something changed.
+    pub fn move_endpoint(&mut self, from: &str, to: &str) -> bool {
+        let mut changed = false;
+        if !self.devices.contains_key(to)
+            && let Some(state) = self.devices.remove(from)
+        {
+            self.devices.insert(to.to_string(), state);
+            changed = true;
+        }
+        let names_from = |text: &str| normalize_endpoint_id(text).as_deref() == Some(from);
+        let rule_devices = self.rules.iter_mut().map(|r| &mut r.device);
+        let hotkey_devices = self.hotkeys.iter_mut().map(|h| &mut h.device);
+        for device in rule_devices.chain(hotkey_devices) {
+            if device.as_deref().is_some_and(names_from) {
+                *device = Some(to.to_string());
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// Forgets what was remembered about this endpoint's preset.
@@ -277,5 +301,51 @@ mod tests {
         state.forget_preset("a");
         assert_eq!(state.current_preset("a"), None);
         assert_eq!(state.current_preset("b"), Some("Loud"));
+    }
+
+    #[test]
+    fn a_followed_device_takes_its_preset_its_rules_and_its_shortcuts_along() {
+        const OLD: &str = "c9e83f64-f4fb-4f1d-bd20-5f7b69587fc7";
+        const NEW: &str = "dfd03a1c-77cf-433c-beb7-d1432d5f06bb";
+        let mut state = TrayState::default();
+        state.set_current_preset(OLD, "Flat");
+        state.rules.push(Rule {
+            device: Some(format!("{{{}}}", OLD.to_uppercase())),
+            app: None,
+            preset: "Bass boost".into(),
+            name: None,
+        });
+        state.hotkeys.push(Hotkey {
+            keys: "Ctrl+Alt+F9".into(),
+            preset: Some("Flat".into()),
+            action: None,
+            device: Some(OLD.into()),
+        });
+        state.hotkeys.push(Hotkey {
+            keys: "Ctrl+Alt+F10".into(),
+            preset: Some("Flat".into()),
+            action: None,
+            device: None,
+        });
+
+        assert!(state.move_endpoint(OLD, NEW));
+        assert_eq!(state.current_preset(NEW), Some("Flat"));
+        assert_eq!(state.current_preset(OLD), None);
+        assert_eq!(state.rules[0].device.as_deref(), Some(NEW));
+        assert_eq!(state.hotkeys[0].device.as_deref(), Some(NEW));
+        assert_eq!(state.hotkeys[1].device, None);
+        assert!(
+            !state.move_endpoint(OLD, NEW),
+            "the second time changes nothing"
+        );
+    }
+
+    #[test]
+    fn a_new_endpoint_that_already_has_a_state_keeps_it() {
+        let mut state = TrayState::default();
+        state.set_current_preset("a", "Old");
+        state.set_current_preset("b", "Own");
+        assert!(!state.move_endpoint("a", "b"));
+        assert_eq!(state.current_preset("b"), Some("Own"));
     }
 }

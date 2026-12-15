@@ -28,6 +28,14 @@ pub enum Notice {
     FilesRepaired,
     FilesProblem,
     ServiceStopped,
+    /// A driver update gave the device a new endpoint; the service registered the APO on it
+    /// (D-71). `to` is the endpoint that counts now.
+    Moved {
+        to: String,
+    },
+    /// The service restarted the Windows Audio service to apply a repair (D-72); the sound
+    /// stopped for a few seconds.
+    AudioRestarted,
 }
 
 impl Notice {
@@ -35,7 +43,7 @@ impl Notice {
     pub fn text(&self, name: &dyn Fn(&str) -> String) -> String {
         match self {
             Notice::Repaired { id } => format!(
-                "Registration restored on {} (a driver update removed it). It applies the next time Windows restarts its audio engine.",
+                "Registration restored on {} (a driver update removed it).",
                 name(id)
             ),
             Notice::Problem { id, state, detail } => {
@@ -43,7 +51,7 @@ impl Notice {
                 let detail = detail.as_deref().unwrap_or("no details");
                 match state {
                     DeviceState::Missing => format!(
-                        "{device} is gone from the registry (a new driver can make a new device). Add the new one with `sfx-install-service device add`."
+                        "{device} is gone from the registry (a new driver can make a new device). If it is the same hardware on a new endpoint, run `sfx-install-service device adopt <old> <new>`."
                     ),
                     DeviceState::SlotTaken => format!(
                         "Another audio effect took the place of ours on {device} ({detail}). Our effects are off there."
@@ -64,6 +72,13 @@ impl Notice {
                 "Audio enhancements are off for {}: our effects do nothing there. Turn them on in Settings > System > Sound (menu: Open sound settings).",
                 name(id)
             ),
+            Notice::Moved { to } => format!(
+                "A driver update gave {} a new Windows identity. The effects were registered on it again and its settings moved.",
+                name(to)
+            ),
+            Notice::AudioRestarted => {
+                "Windows audio was restarted to apply the repair; the sound stopped for a few seconds.".to_string()
+            }
             Notice::FilesRepaired => "The install files (DLL or registration) were restored.".to_string(),
             Notice::FilesProblem => {
                 "The install files cannot be restored; see logs\\install-service.log.".to_string()
@@ -150,6 +165,16 @@ fn changes(before: &StatusFile, now: &StatusFile) -> Vec<Notice> {
             });
         }
     }
+    for moved in &now.moved {
+        if !before.moved.contains(moved) {
+            notices.push(Notice::Moved {
+                to: moved.to.clone(),
+            });
+        }
+    }
+    if now.audio_restarted.is_some() && now.audio_restarted != before.audio_restarted {
+        notices.push(Notice::AudioRestarted);
+    }
     if now.files != before.files {
         match now.files {
             FilesStatus::Repaired => notices.push(Notice::FilesRepaired),
@@ -194,6 +219,8 @@ mod tests {
             updated,
             files: FilesStatus::Ok,
             devices,
+            moved: Vec::new(),
+            audio_restarted: None,
         }
     }
 
@@ -398,5 +425,51 @@ mod tests {
             let text = say(notice.clone());
             assert!(text.chars().count() <= 255, "{notice:?}: {text}");
         }
+    }
+
+    #[test]
+    fn a_followed_device_is_told_once_and_not_at_the_first_look() {
+        use sfx_ipc::install_status::Moved;
+        let mut moved = healthy(2, 1000);
+        moved.moved.push(Moved {
+            from: B.into(),
+            to: A.into(),
+            at: 990,
+        });
+
+        let mut late = InstallWatch::default();
+        assert!(
+            late.look(Some(moved.clone()), 1001).is_empty(),
+            "old news at the start"
+        );
+
+        let mut watch = InstallWatch::default();
+        watch.look(Some(healthy(1, 1000)), 1000);
+        assert_eq!(
+            watch.look(Some(moved.clone()), 1001),
+            vec![Notice::Moved { to: A.into() }]
+        );
+        let mut again = moved;
+        again.events += 1;
+        assert!(watch.look(Some(again), 1002).is_empty());
+    }
+
+    #[test]
+    fn an_audio_restart_is_told_once_and_not_at_the_first_look() {
+        let mut restarted = healthy(2, 1000);
+        restarted.audio_restarted = Some(995);
+
+        let mut late = InstallWatch::default();
+        assert!(late.look(Some(restarted.clone()), 1001).is_empty());
+
+        let mut watch = InstallWatch::default();
+        watch.look(Some(healthy(1, 1000)), 1000);
+        assert_eq!(
+            watch.look(Some(restarted.clone()), 1001),
+            vec![Notice::AudioRestarted]
+        );
+        let mut again = restarted;
+        again.events += 1;
+        assert!(watch.look(Some(again), 1002).is_empty());
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 
+use crate::config::Identity;
 use crate::slot::{Slot, SlotValues};
 use crate::system::{ClassState, DllState, System, SystemError};
 
@@ -9,6 +10,7 @@ use crate::system::{ClassState, DllState, System, SystemError};
 pub struct FakeEndpoint {
     pub slots: BTreeMap<Slot, SlotValues>,
     pub enhancements_off: bool,
+    pub identity: Option<Identity>,
 }
 
 /// Starts healthy: DLL and classes fine, no endpoints. `fail_writes` makes every write fail.
@@ -21,6 +23,9 @@ pub struct FakeSystem {
     pub fail_writes: bool,
     /// One line per write that happened, in order.
     pub writes: Vec<String>,
+    /// How many times the audio service was restarted, and whether the next restarts fail.
+    pub audio_restarts: u32,
+    pub fail_audio_restart: bool,
 }
 
 impl Default for FakeSystem {
@@ -32,6 +37,8 @@ impl Default for FakeSystem {
             apo_class: ClassState::Ok,
             fail_writes: false,
             writes: Vec::new(),
+            audio_restarts: 0,
+            fail_audio_restart: false,
         }
     }
 }
@@ -40,6 +47,15 @@ impl FakeSystem {
     pub fn with_endpoint(mut self, id: &str) -> Self {
         self.endpoints
             .insert(id.to_string(), FakeEndpoint::default());
+        self
+    }
+
+    /// An endpoint on an adapter, as a driver names them.
+    pub fn with_identity(mut self, id: &str, adapter: &str, name: &str) -> Self {
+        self.endpoint(id).identity = Some(Identity {
+            adapter: adapter.to_string(),
+            name: name.to_string(),
+        });
         self
     }
 
@@ -85,6 +101,14 @@ impl FakeSystem {
 impl System for FakeSystem {
     fn endpoint_exists(&self, id: &str) -> Result<bool, SystemError> {
         Ok(self.endpoints.contains_key(id))
+    }
+
+    fn render_endpoints(&self) -> Result<Vec<String>, SystemError> {
+        Ok(self.endpoints.keys().cloned().collect())
+    }
+
+    fn identity(&self, id: &str) -> Result<Option<Identity>, SystemError> {
+        Ok(self.endpoint_ref(id)?.identity.clone())
     }
 
     fn read_slot(&self, id: &str, slot: Slot) -> Result<SlotValues, SystemError> {
@@ -134,6 +158,14 @@ impl System for FakeSystem {
     fn restore_dll(&mut self) -> Result<(), SystemError> {
         self.check_write("dll".to_string())?;
         self.dll = DllState::Ok;
+        Ok(())
+    }
+
+    fn restart_audio(&mut self) -> Result<(), SystemError> {
+        if self.fail_audio_restart {
+            return Err(SystemError("the audio service did not restart".to_string()));
+        }
+        self.audio_restarts += 1;
         Ok(())
     }
 }

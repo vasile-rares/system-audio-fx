@@ -26,7 +26,7 @@ pub enum AddError {
     #[error("{0} is already managed")]
     AlreadyManaged(String),
     #[error(
-        "our APO is already registered in the {0} slot of this endpoint (by the old scripts?): run scripts\\unregister-apo.ps1 first"
+        "our APO is already registered in the {0} slot of this endpoint (not by this program?): remove that value first"
     )]
     AlreadyRegistered(Slot),
     #[error("the {slot} slot already holds {holder}; add --replace to put ours there")]
@@ -64,14 +64,68 @@ pub fn add_device(
         .find_map(|(s, values)| (s == slot).then_some(values))
         .unwrap_or_default();
 
+    let identity = system.identity(&id)?;
     system.write_slot(&id, slot, &SlotValues::ours())?;
     config.devices.push(Device {
         id,
         slot,
         replace: options.replace,
         original,
+        identity,
     });
     Ok(slot)
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AdoptError {
+    #[error("{0} is not managed")]
+    NotManaged(String),
+    #[error(transparent)]
+    Add(#[from] AddError),
+    #[error(transparent)]
+    System(#[from] SystemError),
+}
+
+/// A driver update gave the hardware of a managed device a new endpoint (D-71): registers the APO
+/// on `new` in the same slot and with the same `replace` as `old` had, and swaps the entry of
+/// `old` for it. The saved original is the one the new endpoint held, because that is what
+/// `device remove` must put back there; only if the new endpoint already carries our APO in the
+/// slot (a half-finished earlier try) is the old original kept. `config` is untouched on error.
+pub fn adopt_device(
+    config: &mut InstallConfig,
+    system: &mut impl System,
+    old: &str,
+    new: &str,
+) -> Result<Slot, AdoptError> {
+    let old = normalize_endpoint_id(old).ok_or_else(|| AddError::BadId(old.to_string()))?;
+    let new = normalize_endpoint_id(new).ok_or_else(|| AddError::BadId(new.to_string()))?;
+    let before = config
+        .device(&old)
+        .cloned()
+        .ok_or_else(|| AdoptError::NotManaged(old.clone()))?;
+    if !system.endpoint_exists(&new)? {
+        return Err(AddError::NoSuchEndpoint(new).into());
+    }
+
+    if system.read_slot(&new, before.slot)?.holds_our_apo() {
+        if config.device(&new).is_some() {
+            return Err(AddError::AlreadyManaged(new).into());
+        }
+        let identity = system.identity(&new)?.or(before.identity.clone());
+        config.devices.push(Device {
+            id: new,
+            identity,
+            ..before.clone()
+        });
+    } else {
+        let options = AddOptions {
+            slot: Some(before.slot),
+            replace: before.replace,
+        };
+        add_device(config, system, &new, options)?;
+    }
+    config.devices.retain(|d| d.id != old);
+    Ok(before.slot)
 }
 
 /// The rule of D-63: EFX if empty, else the first free of MFX and SFX; `--slot` overrides it.

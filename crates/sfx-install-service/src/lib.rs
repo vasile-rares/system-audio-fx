@@ -7,8 +7,10 @@
 //! - `config`: `install.json`, the managed devices and the originals to put back.
 //! - `system`: the `System` trait and `observe`, a picture of the machine.
 //! - `plan`: `plan`, `Plan::limit` and `apply`: what to repair, and doing it.
-//! - `device`: `add_device` and `remove_device`.
+//! - `device`: `add_device`, `remove_device` and `adopt_device`.
+//! - `adopt`: finding a device's new endpoint after a driver update and following it (D-71).
 //! - `limiter`: at most 3 repairs in 10 minutes per device, then a conflict.
+//! - `restart`: when the audio service is restarted to apply a repair, and the limit on it (D-72).
 //! - `fake`: an in-memory `System` for tests.
 //! - `layout`: where the DLL and its source copy live under `Program Files`.
 //! - `status`: `state\install-status.json`, what the service tells the tray.
@@ -21,6 +23,7 @@
 
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod adopt;
 #[cfg(windows)]
 pub mod audio;
 pub mod checker;
@@ -33,6 +36,7 @@ pub mod layout;
 pub mod limiter;
 pub mod plan;
 pub mod report;
+pub mod restart;
 #[cfg(windows)]
 pub mod setup;
 pub mod slot;
@@ -46,7 +50,9 @@ pub mod winservice;
 pub mod winsys;
 
 pub use config::{ConfigError, Device, InstallConfig};
-pub use device::{AddError, AddOptions, RemoveError, add_device, remove_device};
+pub use device::{
+    AddError, AddOptions, AdoptError, RemoveError, add_device, adopt_device, remove_device,
+};
 pub use limiter::RepairLimiter;
 pub use plan::{Action, DeviceReport, FilesState, Outcome, Plan, Registration, apply, plan};
 pub use slot::{Slot, SlotValues};

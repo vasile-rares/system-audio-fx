@@ -35,7 +35,11 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-. (Join-Path $PSScriptRoot 'apo-common.ps1')
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    return ([Security.Principal.WindowsPrincipal]$id).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+$script:LogFile = Join-Path $env:ProgramData 'system-audio-fx\logs\apo.log'
 
 if (-not (Test-IsAdmin)) { throw 'Run this script as administrator.' }
 if (-not $ProcmonDir) { $ProcmonDir = Join-Path $env:LOCALAPPDATA 'system-audio-fx\tools\procmon' }

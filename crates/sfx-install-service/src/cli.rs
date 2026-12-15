@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use sfx_install_service::adopt::{SettingsMove, adopt};
 use sfx_install_service::audio;
 use sfx_install_service::config::InstallConfig;
 use sfx_install_service::daemon::{self, Sink};
@@ -94,6 +95,17 @@ enum DeviceCommand {
         #[arg(long)]
         restart_audio: bool,
     },
+    /// A driver update gave a managed device a new endpoint: register the new one in its place
+    /// and move its effect settings (administrator). The service does this by itself for devices
+    /// whose identity it has learned; this is for the ones it could not follow.
+    Adopt {
+        /// The managed endpoint that is gone.
+        old: String,
+        /// The new endpoint of the same hardware, from `device list`.
+        new: String,
+        #[arg(long)]
+        restart_audio: bool,
+    },
     /// Check one device (or all) now and repair what was lost (administrator).
     Repair {
         id: Option<String>,
@@ -136,6 +148,11 @@ pub fn run(cli: Cli) -> Result<()> {
                 restart_audio,
             } => device_add(&id, slot.map(Slot::from), replace, restart_audio),
             DeviceCommand::Remove { id, restart_audio } => device_remove(&id, restart_audio),
+            DeviceCommand::Adopt {
+                old,
+                new,
+                restart_audio,
+            } => device_adopt(&old, &new, restart_audio),
             DeviceCommand::Repair { id, restart_audio } => {
                 device_repair(id.as_deref(), restart_audio)
             }
@@ -397,6 +414,41 @@ fn device_remove(id: &str, restart_audio: bool) -> Result<()> {
         println!("The original slot was put back and the device is no longer managed.");
     } else {
         println!("The device is no longer managed (our APO was not in its slot).");
+    }
+    after_change(restart_audio)
+}
+
+fn device_adopt(old: &str, new: &str, restart_audio: bool) -> Result<()> {
+    let new_id = paths::normalize_endpoint_id(new)
+        .with_context(|| format!("{new:?} is not an endpoint GUID (see `device list`)"))?;
+    setup::prepare_folders()?;
+    let mut config = load_config()?;
+    let mut system = WindowsSystem::machine();
+
+    let backup = setup::export_fx_properties(&new_id)?;
+    println!(
+        "Backup of the new endpoint's registry key: {}",
+        backup.display()
+    );
+    let (slot, settings) = adopt(
+        &mut config,
+        &mut system,
+        &paths::config_dir(),
+        old,
+        new,
+        daemon::unix_now(),
+    )?;
+    save_config(&config).context(
+        "the registration was written but not saved: run `device remove` for the new id",
+    )?;
+    println!("Registered {new_id} in the {slot} slot instead of {old}.");
+    match settings {
+        SettingsMove::Moved => println!("Its effect settings were moved to the new endpoint."),
+        SettingsMove::NothingToMove => println!("The old endpoint had no effect settings file."),
+        SettingsMove::NewHasItsOwn => {
+            println!("The new endpoint already has effect settings; the old file was left alone.")
+        }
+        SettingsMove::Failed(why) => println!("Could not move the effect settings: {why}"),
     }
     after_change(restart_audio)
 }

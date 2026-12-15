@@ -1054,7 +1054,7 @@ removes it first so that it does not repair what is being taken away. The only n
 the real registry). `run --console` runs the same loop in a terminal (Ctrl+C), for debugging;
 `simulate-driver-update <guid>` removes our values from a device. The file logger moved from the
 tray to `sfx-ipc::log` (like `write_atomic`), the service logs to `logs\install-service.log`.
-**Not done, on purpose (deviation from D-64):** the service does **not** restart `audiosrv` after a
+**Not done at first (deviation from D-64), done in D-72:** the service does **not** restart `audiosrv` after a
 repair. The spike (D-66) showed that a running graph ignores a value written under it, but not what
 Windows does after a real driver update (rebuilds the graph by itself, or not), and the check "no
 audio session is active" needs COM in a service; both are measured in step 6 and the restart is
@@ -1088,6 +1088,104 @@ back on. Not done: a warning line in the menu when a device is in conflict (ball
 **Checked:** 10 tests of `installwatch`, 2 in `app`, the menu test; the whole workspace builds,
 589 tests pass, clippy and fmt are clean. **On the desktop:** the owner ran the new tray with the
 service active (a simulated driver update, the menu item, enhancements off) and everything worked.
+
+### D-71 · M5 step 6: a real driver update gives the device a new endpoint; the service follows it
+**What the real test showed (HyperX Cloud 2, "Update driver" → pick the same generic USB audio
+driver, then the restart Windows asked for, together with a Windows Update):** the old endpoint key
+`{c9e83f64-...}` was **deleted** and a new one `{dfd03a1c-...}` appeared for the same USB adapter
+(`{b3f8fa53-...},2` = `{1}.USB\VID_0951&PID_16A4&MI_00\...` and the same name "HyperX Cloud 2"). Its
+EFX slot held Equalizer APO's `{EC1CC9CE-...}`, not ours (who wrote that is unknown). The service
+only said `missing` for the old GUID, forever. D-63..D-65 assumed that a driver update removes our
+values; it can also change the device's identity.
+**Decision (owner, `AskUserQuestion`):** follow the device automatically and move its settings.
+`install.json` keeps an `identity` per device (the adapter instance and the endpoint name), learned
+at `device add` or at the first look. When a managed endpoint is gone and **exactly one** endpoint
+that nobody manages has the same identity, `adopt` registers the APO there in the same slot and with
+the same `replace`, swaps the entry (the saved original becomes what the new endpoint held, so
+`device remove` puts back the right thing), renames `config\<old>.json` to `<new>.json` (not over an
+existing one) and writes the move into `install.json` (`moved`, kept for a week, at most 10). The
+service copies `moved` into the status file; the tray moves its own settings (`tray.json`: the
+remembered preset, the rule in force, rules and shortcuts that name the device) once per run,
+and says so in a balloon. Two candidates, or two gone devices claiming one endpoint, are not guessed:
+the old entry stays `missing` and the balloon tells the owner to run the new
+`device adopt <old> <new>`, which does the same by hand. A saved `install.json` that does not parse
+is never overwritten by a follow. **Rejected:** only telling the owner (not "repair automatic");
+following without moving the settings (the EQ would be lost at every update); matching by name only
+(two "Speakers" on different adapters); the tray editing `install.json` or the service editing
+`tray.json` (each file keeps one writer; `moved` is the message between them).
+**Limits:** a device the user renamed in Windows before the update has another name on the new
+endpoint and is not matched (use `device adopt`). The old entries made before this step get their
+identity only while their endpoint still exists. **Checked:** 17 new tests (matching rules, the
+whole follow through `Checker`, a broken file, the registry code on a scratch key, the tray's state
+and the balloon); 606 tests in the workspace. **On the desktop:** `device adopt` (the manual path)
+moved the HyperX from `c9e83f64` to `dfd03a1c`: `install.json` holds the new id with `replace`, the
+original `{EC1CC9CE-...}`, its identity and the `moved` entry; `config\<new>.json` exists;
+`tray.json` (preset, rule) names the new id; the tray logged and showed the balloon.
+**The automatic path on a real update (second driver update, same HyperX):** the endpoint changed its
+GUID twice in 30 s (`dfd03a1c` -> `68fb8b6c` -> `73d52d70`); the service followed each one without any
+command (about 1 s after Windows created the new key and deleted the old one), the settings moved
+along (`config\73d52d70.json`, a `moved` chain of three entries) and the tray gave a balloon each time.
+The new endpoint's `original` is empty: this time the driver did not copy Equalizer APO's value.
+**Real tests of the CLI (owner, elevated, from `target\release`):** `device repair` by hand with the
+service stopped puts the slot back and the second run says "Nothing to repair"; `update` stops audio
+once and copies the DLL; `uninstall` removes the service, the COM and APO keys, the DLL and `bin\`,
+gives HyperX its `{EC1CC9CE-...}` back and leaves the VG248 slot empty, keeps config, logs and the 19
+backups; `install` plus two `device add` bring both back (`ok`) and `moved` survived. The old
+scripts are deleted (git keeps them); `trace-apo.ps1` stays and no longer needs `apo-common.ps1`.
+**Order of events and the audio restart (measured):** Windows creates the new endpoint key, then deletes
+the old one (0.3 s later); the service registers the slot about 1 s after that. `audiodg` (same pid
+all along) only probed our DLL (created and destroyed after 0 blocks, no `Initialize`, no
+`run\<guid>.bin`) and did not process the new endpoint; after `Restart-Service audiosrv` the log
+showed `shared memory open`, `config file` (the moved one) and `LockForProcess` on it. So after a
+real driver update the repair needs an audio restart to take effect; the policy for that (when, who
+decides, how it is announced) is still to be decided with the owner. **Left over:** `run\<guid>.bin`
+of vanished endpoints is never deleted.
+
+## D-72 · The service restarts the audio service by itself after a repair (M5 step 6)
+
+The second real driver update (D-71) showed that a repair is not enough: `audiodg` only probed our
+DLL on the new endpoint and processed nothing until `Restart-Service audiosrv`. **Decision (owner,
+`AskUserQuestion`):** the service restarts the Windows Audio service **at once** after a successful
+repair (slot, DLL or class) or a follow, without waiting for silence, and the sound stops for 2-3
+seconds. Limits so that a driver that keeps undoing us cannot cut the sound in a loop: at least 20 s
+between two restarts (a held-back one is retried every 5 s, not every 5 minutes) and at most 3 in 10
+minutes (then one warning in the log, and `device repair --restart-audio` still works by hand). A
+restart that fails is logged and counted, never retried in a loop; `audio::restart_quietly` starts
+the service again even when stopping it failed, and tries the start twice. The time goes into the
+status file (`audio_restarted`) after the status of the repair, and the tray says so in a balloon
+(the old "applies the next time Windows restarts its audio engine" is gone from its texts).
+**Rejected:** waiting until no audio session is active (the plan of D-64 and D-69: the owner prefers
+the effect at once to a delayed one; it also needed WASAPI in a service), a menu item "Restart audio"
+(a channel from the tray to the service), only telling the owner. **Limits:** a film or a call stops
+for a moment at every driver update; the first look after the service starts also restarts audio if
+it had to repair something. **Checked:** 10 new tests (the policy alone: nothing, one restart, the
+cooldown, the limit, a failed attempt; the checker: a repair, a follow, a quiet machine, a second
+repair in the cooldown, a failed restart, the time kept across a service restart; the tray's balloon
+once and not at the first look); 616 tests in the workspace. **On the desktop:** `simulate-driver-update`
+on the HyperX: the slot was repaired, the old `audiodg` (pid 16680) stopped its stream within 0.3 s
+and the new one (pid 12064) opened `run\73d52d70-....bin` with the moved preset (preamp -3 dB, 3
+bands) and locked the stream about 3 s after the repair, with no command from the owner; the status
+file got `audio_restarted`. Two simulations 9 s apart: the first was restarted at once (00:06:31), the
+second repair waited (the service looked again every 5 s) and its restart came at 00:06:54, 23 s
+after the first; the rebuilt tray gave both balloons ("Registration restored...", "Windows audio was
+restarted..."), twice. The limit of 3 is covered by tests only. The service log
+writes the lines of one look together, so "restarting" and "running again" show the same
+timestamp; the restart itself took about 5 s.
+
+## D-73 · The service deletes the shared files of vanished endpoints (M5 step 6)
+
+After two driver updates `run\` still held `c9e83f64.bin` and `dfd03a1c.bin`. At every look the
+service deletes `run\<guid>.bin` when the GUID is neither in `MMDevices\Audio\Render` nor in
+`install.json` (a managed device that is only unplugged keeps its file); `default.bin` and anything
+that is not a GUID are never touched, nothing is deleted when the registry lists no endpoint at all
+(more likely a failed read), and a file that is still open just stays until a later look.
+**Rejected:** the APO deleting its own file (it runs in `audiodg` and does not know the endpoint is
+gone), the tray doing it (the service already has the registry and the lists), also deleting
+`config\<guid>.json` (those are the owner's settings; they move with a follow, D-71). **Checked:** 4
+tests (the vanished one goes and the rest stays, a managed unplugged device, an empty registry list,
+no folder given); 620 tests in the workspace. **On the desktop:** after `install` of the new exe the first look deleted
+`c9e83f64.bin` and `dfd03a1c.bin` and logged "removed 2 shared file(s)"; the two live ones and
+`default.bin` stayed.
 
 ## Open
 

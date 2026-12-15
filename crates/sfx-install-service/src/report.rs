@@ -85,11 +85,13 @@ mod tests {
     fn status(system: &FakeSystem) -> String {
         let config = InstallConfig {
             version: VERSION,
+            moved: Vec::new(),
             devices: vec![Device {
                 id: ID.to_string(),
                 slot: Slot::Efx,
                 replace: false,
                 original: SlotValues::default(),
+                identity: None,
             }],
         };
         let observed = observe(system, &config).unwrap();

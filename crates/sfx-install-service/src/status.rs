@@ -3,15 +3,20 @@
 //! because it needs `Plan` and `Outcome`. (An `impl StatusFile` could not be written in this crate
 //! anyway: a type's own methods must be in the crate that defines it.)
 
-pub use sfx_ipc::install_status::{DeviceState, DeviceStatus, FilesStatus, StatusFile, VERSION};
+pub use sfx_ipc::install_status::{
+    DeviceState, DeviceStatus, FilesStatus, Moved, StatusFile, VERSION,
+};
 
 use crate::plan::{Action, FilesState, Outcome, Plan, Registration};
 
-/// The status after one look: `plan` is what was seen, `outcomes` what was done about it.
+/// The status after one look: `plan` is what was seen, `outcomes` what was done about it, `moved`
+/// the devices that were followed to a new endpoint (the whole recent list, not only this look's).
 pub fn build(
     previous: Option<&StatusFile>,
     plan: &Plan,
     outcomes: &[Outcome],
+    moved: &[Moved],
+    audio_restarted: Option<u64>,
     now: u64,
 ) -> StatusFile {
     let devices: Vec<DeviceStatus> = plan
@@ -74,8 +79,15 @@ pub fn build(
         updated: now,
         files,
         devices,
+        moved: moved.to_vec(),
+        audio_restarted,
     };
-    if previous.is_none_or(|p| p.files != status.files || p.devices != status.devices) {
+    if previous.is_none_or(|p| {
+        p.files != status.files
+            || p.devices != status.devices
+            || p.moved != status.moved
+            || p.audio_restarted != status.audio_restarted
+    }) {
         status.events += 1;
     }
     status
@@ -96,6 +108,7 @@ mod tests {
     fn config() -> InstallConfig {
         InstallConfig {
             version: CONFIG_VERSION,
+            moved: Vec::new(),
             devices: [A, B]
                 .iter()
                 .map(|id| Device {
@@ -103,6 +116,7 @@ mod tests {
                     slot: Slot::Efx,
                     replace: false,
                     original: SlotValues::default(),
+                    identity: None,
                 })
                 .collect(),
         }
@@ -124,7 +138,7 @@ mod tests {
         let config = config();
         let plan = plan(&config, &observe(system, &config).unwrap());
         let outcomes = apply(&plan, system);
-        build(previous, &plan, &outcomes, now)
+        build(previous, &plan, &outcomes, &[], None, now)
     }
 
     #[test]

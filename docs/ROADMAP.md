@@ -18,7 +18,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
 | M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
 | M4 | Tray service and IPC | done on the desktop (D-45..D-62); laptop not retested |
-| M5 | Install service | in progress: steps 1-5 done (D-66..D-70) |
+| M5 | Install service | done: steps 1-6 run on the desktop (D-66..D-73) |
 | M6 | Interface | |
 | M7 | Next effects | |
 | M8 | External plugins (CLAP, VST3) | |
@@ -99,7 +99,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   `audiodg` on the desktop and it works (D-53). Step 1b is written and tested too (D-54): live values
   move the sound with a glide, a structural one swaps the graph, levels go to the shared memory;
   run in `audiodg` on the desktop: it works (0.449 % of one core for 3 bands, no trips, nothing leaked). Step 2 is written and tested (D-55..D-57): `sfx-ipc` has the protocol and a blocking client, `sfx-tray` a pipe server (`tokio`, current user only) with `status`, `params`, `set`, `clear`, and `sfx-ctl` is the command-line client; `poke` is gone. Run on the desktop in `audiodg`: `sfx-ctl status`, `params`, `set` and `clear` work through `sfx-tray` (D-57). Step 3a is written, tested and run on the desktop (D-58): presets, `preset apply` and `save` in the tray and in `sfx-ctl`, the bundled presets, `Config::to_json` and `with_values`; the run showed a 300 ms jump back to the old file's value after `save`, fixed in the APO (the file is read when a new generation arrives). Step 3b is done and seen on the desktop (D-59): the icon (`assets/tray.ico`, a placeholder), the menu (presets with the current one checked, open folder, start with Windows, exit), a mutex for one instance, the autostart value in `HKCU\...\Run`, `logs\tray.log`, and `sfx-tray` as a GUI program in release. Step 4 is done and run on the desktop (D-60): the APO learns its endpoint ID at `Initialize` (spike of D-49: `PKEY_AudioEndpoint_GUID`), reads `config\<guid>.json` with `config.json` as the default and switches live when the file appears or goes, `run\<guid>.bin` is its shared file; the tray finds the managed endpoints in the registry, every command works on one (the named one, the Windows default, the only one), `sfx-ctl` has `--device`, `device list` and `device reset`, `tray.json` has rules per device applied at start, and the menu gets a submenu per endpoint from two on. The submenu and two endpoints at once are covered by tests only. Step 5 is done and run on the desktop (D-61; only Active sessions count, after Discord kept an Inactive one open): `sessions` reads the WASAPI sessions of an endpoint, `apprules` decides when a rule begins, switches and ends (about 3 s after the program is gone), the tray looks once a second, and the end puts back what the endpoint had before, unless its file was changed meanwhile. Step 6 is done and run on the desktop (D-62): global shortcuts from `tray.json` (`global-hotkey`) apply a preset or the next/previous one, with a balloon for the result and for errors. Step 7, the real test with HyperX Cloud 2 and the VG248 monitor registered together, passed: both endpoints ran at once, each with its own shared memory and config file; a rule for Discord applied on the monitor, where Discord had its session, and not on the HyperX; a shortcut with a `device` changed only the monitor; `device reset` on an existing file gave `config.json` back in under 2 s; a slider moved with `sfx-ctl set` glided without a click, and the menu showed a submenu per endpoint. M4 is done. Next: M5 (install service). The assumptions of D-46 and D-49 are both confirmed.
-- **M5 in progress:** decided with `/grilling` (D-63..D-65), steps listed under M5 below. Step 1
+- **M5 done:** decided with `/grilling` (D-63..D-65), steps listed under M5 below. Step 1
   (spike on the desktop) is done (D-66): the DLL loads from `Program Files`, a slot value edited
   under a running graph changes nothing until `audiosrv` restarts, "Audio enhancements" off is
   `FxProperties {1da5d803-...},5` = 1. Step 2 is done (D-67): the library `sfx-install-service`
@@ -108,7 +108,10 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   on `winreg`, the CLI, and both endpoints registered by it instead of the scripts. Step 4 is done on the desktop (D-69): the
   Windows service `SfxInstallService` repaired a simulated driver update in about 2 s and writes
   `state\install-status.json`. Step 5 is done on the desktop (D-70): the tray turns that file into
-  balloons and has the menu item "Open sound settings". Next: step 6.
+  balloons and has the menu item "Open sound settings". Step 6 is done on the desktop (D-71..D-73): the conflict, crash-restart, `device repair`, `update` and `uninstall` plus
+  reinstall tests pass; a real driver update on the HyperX gave it a new endpoint GUID, so the service now
+  follows a device to its new endpoint, by itself, twice in one real update. The old scripts are deleted.
+  Measured: the repaired slot only takes effect after an audio restart, so the service now restarts audio by itself (D-72, run on the desktop: repaired and audible again about 3 s later, the cooldown and the balloon seen). M5 is done; next: M6 (interface).
 - **Open questions:** the UI framework and the licence are decided later (the config format is
   decided, D-35).
 - **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
@@ -274,7 +277,16 @@ replaces the `.ps1` scripts. Steps, each building and passing the checks:
    status file once a second and gives balloons for repaired / problem / enhancements off / files /
    service stopped; the menu item "Open sound settings"; the status types moved to
    `sfx_ipc::install_status`.
-6. **Real test**: the simulation, then one real driver update on the desktop; delete the scripts.
+6. **Real test** - **done on the desktop**: conflict (4 simulations in 10 minutes → `conflict`, manual
+   `device repair` and a service restart clear it) and a killed service (back in 5.6 s, repairs
+   again) pass on the desktop. A real driver update changed the endpoint's GUID (D-71): the service
+   now follows a device to its new endpoint and `device adopt` does it by hand (run on the
+   desktop, works; the automatic path is covered by tests only). `device repair` by hand, `update` and
+   `uninstall` followed by `install` and `device add` also pass on the desktop; the old scripts are
+   deleted. A second real driver update was followed automatically (two GUID changes in 30 s); the new
+   endpoint processed audio only after `Restart-Service audiosrv`. The service now restarts audio by itself after a repair
+   (D-72: at once, 20 s apart at least, 3 in 10 minutes at most; run on the desktop, the limit of 3 by tests).
+   The service now deletes the `run\<guid>.bin` of vanished endpoints (D-73, run on the desktop). `device remove` and `device add` again on the VG248: the list went to 1 device and back to 2, the service did not repair it while it was removed.
 
 **Rust:** Windows services, `unsafe` registry and service FFI behind a safe trait, a pure planner
 tested with a fake, `clap` subcommands, atomic file writes.

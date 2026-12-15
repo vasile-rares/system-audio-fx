@@ -44,9 +44,7 @@ fn audiodg_is_running() -> Result<bool> {
     Ok(list.to_ascii_lowercase().contains("audiodg.exe"))
 }
 
-/// Stops the service and waits until `audiodg.exe` has let go of its DLLs.
-pub fn stop() -> Result<()> {
-    println!("Stopping the Windows Audio service (sound stops for a few seconds)...");
+fn stop_quietly() -> Result<()> {
     output("net", &["stop", SERVICE, "/y"])?;
     wait_until("the audio service to stop", 30, || {
         service_state_is("STOPPED")
@@ -54,11 +52,21 @@ pub fn stop() -> Result<()> {
     wait_until("audiodg.exe to exit", 15, || Ok(!audiodg_is_running()?))
 }
 
-pub fn start() -> Result<()> {
+fn start_quietly() -> Result<()> {
     output("net", &["start", SERVICE])?;
     wait_until("the audio service to run", 30, || {
         service_state_is("RUNNING")
-    })?;
+    })
+}
+
+/// Stops the service and waits until `audiodg.exe` has let go of its DLLs.
+pub fn stop() -> Result<()> {
+    println!("Stopping the Windows Audio service (sound stops for a few seconds)...");
+    stop_quietly()
+}
+
+pub fn start() -> Result<()> {
+    start_quietly()?;
     println!("Windows Audio service is running again.");
     Ok(())
 }
@@ -76,4 +84,13 @@ pub fn while_stopped<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
 /// A plain restart, for `--restart-audio`.
 pub fn restart() -> Result<()> {
     while_stopped(|| Ok(()))
+}
+
+/// The restart the install service does by itself (D-72). It prints nothing, because a service
+/// has no console. The audio service is started again even when stopping it failed, and once
+/// more if the first start failed: sound must not stay dead because of this program.
+pub fn restart_quietly() -> Result<()> {
+    let stopped = stop_quietly();
+    let started = start_quietly().or_else(|_| start_quietly());
+    stopped.and(started)
 }

@@ -3,14 +3,18 @@
 //! Generic over `System`, so the whole cycle is tested with `FakeSystem`; the service loop in
 //! `daemon` only decides when to call `check`.
 
+use std::fs;
 use std::path::PathBuf;
 
 use sfx_ipc::files::write_atomic;
 pub use sfx_ipc::log::Level;
+use sfx_ipc::paths::normalize_endpoint_id;
 
+use crate::adopt::{Followed, SettingsMove, follow, learn_identities};
 use crate::config::InstallConfig;
 use crate::limiter::RepairLimiter;
 use crate::plan::{Action, Outcome, apply, plan};
+use crate::restart::{AudioRestart, Decision};
 use crate::status::{DeviceState, StatusFile, build as build_status};
 use crate::system::{System, observe};
 
@@ -38,37 +42,72 @@ pub struct Checker<S: System> {
     pub system: S,
     config_path: PathBuf,
     status_path: PathBuf,
+    /// The folder with the `<guid>.json` effect settings that follow a device (D-71).
+    settings_dir: PathBuf,
     limiter: RepairLimiter,
     /// The last `install.json` that parsed; kept when a later one does not.
     config: InstallConfig,
     last_config_error: Option<String>,
     previous: Option<StatusFile>,
     last_write: u64,
+    /// Attempts that failed and were already said, so a look every 5 minutes does not repeat them.
+    told_failures: Vec<String>,
+    /// A restart of the audio service is owed after a repair (D-72).
+    restart: AudioRestart,
+    audio_restarted: Option<u64>,
+    told_limited: bool,
+    /// The folder with the `<guid>.bin` shared files; `None` means they are left alone.
+    run_dir: Option<PathBuf>,
 }
 
 impl<S: System> Checker<S> {
     /// Picks up the counter of an existing status file, so `events` keeps growing across restarts
     /// of the service and the tray never sees it go backwards.
-    pub fn new(system: S, config_path: PathBuf, status_path: PathBuf) -> Self {
+    pub fn new(
+        system: S,
+        config_path: PathBuf,
+        status_path: PathBuf,
+        settings_dir: PathBuf,
+    ) -> Self {
         let previous = std::fs::read_to_string(&status_path)
             .ok()
             .and_then(|text| StatusFile::parse(&text));
+        let audio_restarted = previous.as_ref().and_then(|p| p.audio_restarted);
         Self {
             system,
             config_path,
             status_path,
+            settings_dir,
             limiter: RepairLimiter::new(),
             config: InstallConfig::default(),
             last_config_error: None,
             previous,
             last_write: 0,
+            told_failures: Vec::new(),
+            restart: AudioRestart::new(),
+            audio_restarted,
+            told_limited: false,
+            run_dir: None,
         }
+    }
+
+    /// Makes every look delete the `<guid>.bin` files of endpoints that are gone from the registry
+    /// (D-73).
+    pub fn with_run_dir(mut self, run_dir: PathBuf) -> Self {
+        self.run_dir = Some(run_dir);
+        self
+    }
+
+    /// The service should look again in a few seconds, not in 5 minutes: a restart is waiting.
+    pub fn restart_pending(&self) -> bool {
+        self.restart.pending()
     }
 
     /// `now` is unix seconds. Never fails: whatever goes wrong comes back as log lines.
     pub fn check(&mut self, now: u64) -> Vec<LogLine> {
         let mut log = Vec::new();
         self.reload_config(&mut log);
+        self.follow_devices(now, &mut log);
 
         let observed = match observe(&self.system, &self.config) {
             Ok(observed) => observed,
@@ -86,11 +125,166 @@ impl<S: System> Checker<S> {
         for outcome in &outcomes {
             log.push(describe_outcome(outcome));
         }
+        if outcomes.iter().any(|o| o.result.is_ok()) {
+            self.restart.want();
+        }
 
-        let status = build_status(self.previous.as_ref(), &plan, &outcomes, now);
+        let status = build_status(
+            self.previous.as_ref(),
+            &plan,
+            &outcomes,
+            &self.config.moved,
+            self.audio_restarted,
+            now,
+        );
         self.note_changes(&status, &mut log);
         self.write_status(status, now, &mut log);
+        self.remove_stale_run_files(&mut log);
+        self.restart_audio_if_due(now, &mut log);
         log
+    }
+
+    /// Deletes `run\<guid>.bin` of endpoints that no longer exist in the registry and that are not in
+    /// `install.json` either (a managed device that is only unplugged keeps its file). A file that
+    /// is still open somewhere cannot be deleted; it stays until a later look. Nothing is deleted
+    /// when the registry lists no endpoint at all, which is more likely a failed read than an
+    /// empty machine.
+    fn remove_stale_run_files(&self, log: &mut Vec<LogLine>) {
+        let Some(dir) = &self.run_dir else { return };
+        let Ok(endpoints) = self.system.render_endpoints() else {
+            return;
+        };
+        if endpoints.is_empty() {
+            return;
+        }
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        let mut removed = 0;
+        for path in entries.flatten().map(|e| e.path()) {
+            let Some(id) = (path.extension().is_some_and(|e| e == "bin"))
+                .then(|| path.file_stem()?.to_str().and_then(normalize_endpoint_id))
+                .flatten()
+            else {
+                continue; // `default.bin` and anything else that is not an endpoint's file
+            };
+            let known = endpoints.contains(&id) || self.config.devices.iter().any(|d| d.id == id);
+            if !known && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            log.push(LogLine::new(
+                Level::Info,
+                format!("removed {removed} shared file(s) of endpoints that are gone"),
+            ));
+        }
+    }
+
+    /// Restarts the Windows Audio service once a repair is owed and the limit allows it (D-72). The
+    /// status of the repair is already written, so the tray learns of it before the sound stops.
+    fn restart_audio_if_due(&mut self, now: u64, log: &mut Vec<LogLine>) {
+        match self.restart.poll(now) {
+            Decision::Nothing | Decision::Wait => {}
+            Decision::Limited => {
+                if !self.told_limited {
+                    self.told_limited = true;
+                    log.push(LogLine::new(
+                        Level::Warn,
+                        "the audio service was restarted 3 times in 10 minutes; \
+                         the next restart waits, `device repair --restart-audio` does it now",
+                    ));
+                }
+            }
+            Decision::Restart => {
+                self.told_limited = false;
+                log.push(LogLine::new(
+                    Level::Info,
+                    "restarting the Windows Audio service to apply the repair",
+                ));
+                self.restart.tried(now);
+                match self.system.restart_audio() {
+                    Ok(()) => {
+                        self.audio_restarted = Some(now);
+                        log.push(LogLine::new(
+                            Level::Info,
+                            "the Windows Audio service is running again",
+                        ));
+                        self.write_restart_news(now, log);
+                    }
+                    Err(e) => log.push(LogLine::new(
+                        Level::Error,
+                        format!("could not restart the Windows Audio service: {e}"),
+                    )),
+                }
+            }
+        }
+    }
+
+    /// Writes the status again with the time of the restart, as a new event.
+    fn write_restart_news(&mut self, now: u64, log: &mut Vec<LogLine>) {
+        let Some(mut status) = self.previous.clone() else {
+            return;
+        };
+        status.audio_restarted = self.audio_restarted;
+        status.updated = now;
+        status.events += 1;
+        self.write_status(status, now, log);
+    }
+
+    /// Learns the identity of new devices and follows the ones whose endpoint was replaced by a
+    /// driver update (D-71). Saves `install.json` when it changed; never while the file on disk is
+    /// broken (the list in memory is then an old one, and writing it would destroy the owner's file).
+    fn follow_devices(&mut self, now: u64, log: &mut Vec<LogLine>) {
+        if self.last_config_error.is_some() {
+            return;
+        }
+        let mut changed = learn_identities(&mut self.config, &self.system);
+        match follow(&mut self.config, &mut self.system, &self.settings_dir, now) {
+            Ok(followed) => {
+                for item in followed {
+                    match item {
+                        Followed::Done {
+                            from,
+                            to,
+                            slot,
+                            settings,
+                        } => {
+                            changed = true;
+                            self.restart.want();
+                            log.push(LogLine::new(
+                                Level::Info,
+                                format!(
+                                    "{from} has a new endpoint {to}: registered the {slot} slot there{}",
+                                    describe_settings(&settings)
+                                ),
+                            ));
+                        }
+                        Followed::Failed { from, to, why } => {
+                            let key = format!("{from}>{to}");
+                            if !self.told_failures.contains(&key) {
+                                self.told_failures.push(key);
+                                log.push(LogLine::new(
+                                    Level::Warn,
+                                    format!("{from} seems to be {to} now, but: {why}"),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => log.push(LogLine::new(
+                Level::Warn,
+                format!("cannot look for new endpoints: {e}"),
+            )),
+        }
+        changed |= self.config.prune_moved(now);
+        if changed && let Err(e) = self.config.save(&self.config_path) {
+            log.push(LogLine::new(
+                Level::Error,
+                format!("cannot write {}: {e}", self.config_path.display()),
+            ));
+        }
     }
 
     fn reload_config(&mut self, log: &mut Vec<LogLine>) {
@@ -167,6 +361,18 @@ impl<S: System> Checker<S> {
     }
 }
 
+fn describe_settings(settings: &SettingsMove) -> String {
+    match settings {
+        SettingsMove::Moved => "; its effect settings moved with it".to_string(),
+        SettingsMove::NothingToMove => String::new(),
+        SettingsMove::NewHasItsOwn => {
+            "; the new endpoint already had effect settings, the old ones stay where they are"
+                .to_string()
+        }
+        SettingsMove::Failed(why) => format!("; could not move its effect settings: {why}"),
+    }
+}
+
 fn describe_outcome(outcome: &Outcome) -> LogLine {
     let what = match &outcome.action {
         Action::RestoreDll => "the DLL".to_string(),
@@ -211,15 +417,22 @@ mod tests {
                 .insert(Slot::Efx, SlotValues::ours());
             let config = InstallConfig {
                 version: 1,
+                moved: Vec::new(),
                 devices: vec![Device {
                     id: A.to_string(),
                     slot: Slot::Efx,
                     replace: false,
                     original: SlotValues::default(),
+                    identity: None,
                 }],
             };
             config.save(&dir.join("install.json")).unwrap();
-            let checker = Checker::new(system, dir.join("install.json"), dir.join("status.json"));
+            let checker = Checker::new(
+                system,
+                dir.join("install.json"),
+                dir.join("status.json"),
+                dir.join("config"),
+            );
             Self { dir, checker }
         }
 
@@ -274,7 +487,152 @@ mod tests {
         let status = f.status();
         assert_eq!(status.devices[0].state, DeviceState::Repaired);
         assert_eq!(status.devices[0].repaired_at, Some(1010));
-        assert_eq!(status.events, 2);
+        assert_eq!(status.events, 3, "the repair, then the restart");
+        assert_eq!(status.audio_restarted, Some(1010));
+        assert_eq!(f.checker.system.audio_restarts, 1);
+        assert!(texts(&log).contains("restarting the Windows Audio service"));
+    }
+
+    const GONE: &str = "dfd03a1c-77cf-433c-beb7-d1432d5f06bb";
+    const OTHER: &str = "35393ece-fd95-4e26-a094-a91b634e9e10";
+
+    fn run_files(f: &Fixture) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(f.dir.join("run"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn with_run_files(name: &str) -> Fixture {
+        let mut f = Fixture::new(name);
+        let run = f.dir.join("run");
+        fs::create_dir_all(&run).unwrap();
+        for file in [
+            format!("{A}.bin"),
+            format!("{GONE}.bin"),
+            format!("{OTHER}.bin"),
+            "default.bin".to_string(),
+            "notes.txt".to_string(),
+        ] {
+            fs::write(run.join(file), "x").unwrap();
+        }
+        f.checker.system.endpoint(OTHER); // exists, not managed
+        f.checker.run_dir = Some(run);
+        f
+    }
+
+    #[test]
+    fn the_shared_files_of_vanished_endpoints_are_deleted_and_nothing_else() {
+        let mut f = with_run_files("run-clean");
+        let log = f.checker.check(1000);
+        assert_eq!(
+            run_files(&f),
+            vec![
+                format!("{OTHER}.bin"),
+                format!("{A}.bin"),
+                "default.bin".to_string(),
+                "notes.txt".to_string()
+            ]
+        );
+        assert!(
+            texts(&log).contains("removed 1 shared file"),
+            "{}",
+            texts(&log)
+        );
+        // Quiet afterwards.
+        assert!(!texts(&f.checker.check(1100)).contains("shared file"));
+    }
+
+    #[test]
+    fn a_managed_device_that_is_only_unplugged_keeps_its_file() {
+        let mut f = with_run_files("run-keep-managed");
+        f.checker.system.endpoints.remove(A); // gone from the registry, still in install.json
+        f.checker.check(1000);
+        assert!(run_files(&f).contains(&format!("{A}.bin")));
+    }
+
+    #[test]
+    fn nothing_is_deleted_when_the_registry_lists_no_endpoint() {
+        let mut f = with_run_files("run-empty-list");
+        f.checker.system.endpoints.clear();
+        f.checker.check(1000);
+        assert_eq!(run_files(&f).len(), 5);
+    }
+
+    #[test]
+    fn a_checker_without_a_run_folder_deletes_nothing() {
+        let mut f = Fixture::new("run-none");
+        let run = f.dir.join("run");
+        fs::create_dir_all(&run).unwrap();
+        fs::write(run.join(format!("{GONE}.bin")), "x").unwrap();
+        f.checker.check(1000);
+        assert_eq!(fs::read_dir(&run).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_healthy_machine_never_restarts_the_audio_service() {
+        let mut f = Fixture::new("no-restart");
+        f.checker.check(1000);
+        f.checker.check(1100);
+        assert_eq!(f.checker.system.audio_restarts, 0);
+        assert_eq!(f.status().audio_restarted, None);
+        assert!(!f.checker.restart_pending());
+    }
+
+    #[test]
+    fn a_second_repair_soon_after_waits_for_the_cooldown_and_then_restarts() {
+        use crate::restart::COOLDOWN_SECS;
+        let mut f = Fixture::new("cooldown");
+        f.checker.check(1000);
+        f.checker.system.driver_update(A);
+        f.checker.check(1010);
+        assert_eq!(f.checker.system.audio_restarts, 1);
+
+        f.checker.system.driver_update(A);
+        f.checker.check(1015);
+        assert_eq!(f.checker.system.audio_restarts, 1, "too soon");
+        assert!(f.checker.restart_pending(), "the service looks again soon");
+
+        f.checker.check(1010 + COOLDOWN_SECS);
+        assert_eq!(f.checker.system.audio_restarts, 2);
+        assert!(!f.checker.restart_pending());
+        assert_eq!(f.status().audio_restarted, Some(1010 + COOLDOWN_SECS));
+    }
+
+    #[test]
+    fn a_restart_that_fails_is_said_and_not_tried_in_a_loop() {
+        let mut f = Fixture::new("restart-fails");
+        f.checker.check(1000);
+        f.checker.system.fail_audio_restart = true;
+        f.checker.system.driver_update(A);
+
+        let log = f.checker.check(1010);
+        assert!(
+            texts(&log).contains("could not restart the Windows Audio service"),
+            "{}",
+            texts(&log)
+        );
+        assert_eq!(f.status().audio_restarted, None);
+        assert_eq!(f.status().devices[0].state, DeviceState::Repaired);
+        assert!(!f.checker.restart_pending(), "no retry by itself");
+    }
+
+    #[test]
+    fn the_time_of_the_last_restart_survives_a_restart_of_the_service() {
+        let mut f = Fixture::new("restart-kept");
+        f.checker.check(1000);
+        f.checker.system.driver_update(A);
+        f.checker.check(1010);
+
+        let again = Checker::new(
+            FakeSystem::default(),
+            f.dir.join("install.json"),
+            f.dir.join("status.json"),
+            f.dir.join("config"),
+        );
+        assert_eq!(again.audio_restarted, Some(1010));
     }
 
     #[test]
@@ -373,8 +731,82 @@ mod tests {
             system,
             f.dir.join("install.json"),
             f.dir.join("status.json"),
+            f.dir.join("config"),
         );
         again.check(2000);
         assert!(f.status().events > events);
+    }
+
+    const NEW: &str = "dfd03a1c-77cf-433c-beb7-d1432d5f06bb";
+    const USB: &str = r"{1}.USB\VID_0951&PID_16A4&MI_00\7&3321D09B&0&0000";
+
+    fn identity() -> crate::config::Identity {
+        crate::config::Identity {
+            adapter: USB.to_string(),
+            name: "HyperX Cloud 2".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_new_endpoint_from_a_driver_update_is_followed_and_told() {
+        let mut f = Fixture::new("follow");
+        f.checker.system.endpoint(A).identity = Some(identity());
+        f.checker.check(1000);
+        let saved = InstallConfig::load(&f.dir.join("install.json")).unwrap();
+        assert_eq!(
+            saved.devices[0].identity,
+            Some(identity()),
+            "learned and saved"
+        );
+
+        fs::create_dir_all(f.dir.join("config")).unwrap();
+        fs::write(f.dir.join("config").join(format!("{A}.json")), "{}").unwrap();
+        f.checker.system.endpoints.remove(A);
+        f.checker.system.endpoint(NEW).identity = Some(identity());
+        f.checker
+            .system
+            .put_foreign(NEW, Slot::Efx, "{11111111-2222-3333-4444-555555555555}");
+        let mut saved = saved;
+        saved.devices[0].replace = true;
+        saved.save(&f.dir.join("install.json")).unwrap();
+
+        let log = f.checker.check(1100);
+        assert!(texts(&log).contains("new endpoint"), "{}", texts(&log));
+        let status = f.status();
+        assert_eq!(status.devices.len(), 1);
+        assert_eq!(status.devices[0].id, NEW);
+        assert_eq!(status.devices[0].state, DeviceState::Ok);
+        assert_eq!(status.moved.len(), 1);
+        assert_eq!(
+            (status.moved[0].from.as_str(), status.moved[0].to.as_str()),
+            (A, NEW)
+        );
+        assert!(status.events > 1);
+        assert_eq!(
+            f.checker.system.audio_restarts, 1,
+            "the follow needs a restart too"
+        );
+        let saved = InstallConfig::load(&f.dir.join("install.json")).unwrap();
+        assert_eq!(saved.devices[0].id, NEW);
+        assert!(f.dir.join("config").join(format!("{NEW}.json")).exists());
+        assert!(!f.dir.join("config").join(format!("{A}.json")).exists());
+
+        // A look later nothing new happens, and the move stays in the status for the tray.
+        f.checker.check(1200);
+        assert_eq!(f.status().moved.len(), 1);
+        assert_eq!(f.status().events, status.events);
+    }
+
+    #[test]
+    fn a_broken_install_json_is_never_overwritten_by_a_follow() {
+        let mut f = Fixture::new("broken-follow");
+        f.checker.system.endpoint(A).identity = Some(identity());
+        f.checker.check(1000);
+        fs::write(f.dir.join("install.json"), "{ not json").unwrap();
+        f.checker.check(1100);
+        assert_eq!(
+            fs::read_to_string(f.dir.join("install.json")).unwrap(),
+            "{ not json"
+        );
     }
 }
