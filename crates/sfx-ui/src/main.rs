@@ -1,6 +1,10 @@
 //! The interface window (M6, D-74, D-80): the signal path on the left, the editor of the
 //! selected effect on the right. All state and logic are in `view`; the model is the
 //! `sfx_ui` library.
+//!
+//! In release it is a program without a console window; in debug it keeps its console.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod theme;
 mod view;
