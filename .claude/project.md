@@ -51,7 +51,7 @@ independent of the APO host so a virtual-device mode can be added later.
 | APO engine | processes audio through the effect graph; reads its own config | DLL in `audiodg.exe`, LocalService | Windows restarts the audio engine |
 | Tray service | presets, per-device/per-app rules, hotkeys, plugin management, AI, MCP | user process, starts with session | audio continues with last saved config |
 | Install service | registers the APO, repairs it after driver updates | Windows service, SYSTEM | only automatic repair stops |
-| Interface | chain editor, EQ curve, plugin windows, spectrum (FFT here), meters, A/B | separate process from the tray | nothing |
+| Interface | chain editor, EQ curve, plugin windows, spectrum (FFT in the engine, D-83), meters, A/B | separate process from the tray | nothing |
 
 Communication: the config file on disk (in `ProgramData`, own versioned format) is the source
 of truth; the service writes it, the engine reads it. Live parameters go to the engine and
@@ -71,7 +71,7 @@ wins (effects still apply to all audio, only the preset changes).
 - Startup: audio engine loads the APO → APO reads config, builds the graph. Tray connects to
   shared memory. UI doesn't start unless opened.
 - Moving a slider: UI → service → shared memory → engine picks it up at the next block and
-  glides to it. Spectrum: engine copies samples only while the window is open.
+  glides to it. Spectrum: the engine computes it (FFT on a control thread, bands into shared memory) only while the window asks for it.
 - Changing the chain/preset: service writes config and signals; a background thread in the
   engine builds the new graph, swaps it atomically between blocks, frees the old one off
   the audio thread.

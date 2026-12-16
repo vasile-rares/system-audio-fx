@@ -26,6 +26,8 @@ pub mod method {
     pub const CONFIG_GET: &str = "config_get";
     pub const CONFIG_SET: &str = "config_set";
     pub const EFFECT_TYPES: &str = "effect_types";
+    pub const SPECTRUM: &str = "spectrum";
+    pub const COST: &str = "cost";
 }
 
 pub mod code {
@@ -251,6 +253,51 @@ pub struct DeviceResetResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StatusResult {
     pub endpoints: Vec<EndpointStatus>,
+}
+
+/// The spectrum of the whole chain, before and after (D-83). Asking for it is also what tells
+/// the engine to compute it, so a client polls it only while it shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SpectrumResult {
+    /// 0: the engine has no spectrum (an older audio engine, or none running); no bands then.
+    pub version: u32,
+    /// Counts up each time the engine computes new bands; equal values mean the same picture.
+    pub sequence: u32,
+    pub low_hz: f32,
+    pub bands_per_octave: u32,
+    /// Level of each band in dBFS (amplitude of a sine in the band), before the chain.
+    pub input_db: Vec<f32>,
+    /// The same after the chain.
+    pub output_db: Vec<f32>,
+}
+
+/// What the chain costs, as the engine measured it over the last half second (D-85). Asking for
+/// it is also what tells the engine to measure, so a client polls it only while it shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CostResult {
+    /// 0: the engine cannot say what the chain costs (an older audio engine); nothing else is set.
+    pub version: u32,
+    /// Counts up each time the engine writes new figures.
+    pub sequence: u32,
+    /// The whole chain's share of one core, in parts per million (1_000_000 is a full core).
+    pub total_ppm: u32,
+    /// The longest block, in microseconds.
+    pub worst_us: u32,
+    /// How long a block of audio lasts, in microseconds: what one block may take at most.
+    pub block_us: u32,
+    /// The latency the chain adds, in frames.
+    pub latency_frames: u32,
+    /// One entry for each effect the engine runs, in order.
+    pub stages: Vec<StageCostEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StageCostEntry {
+    /// The node of the config this effect comes from; `None` for one the engine added (the
+    /// automatic headroom).
+    pub node: Option<u32>,
+    pub ppm: u32,
+    pub latency_frames: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

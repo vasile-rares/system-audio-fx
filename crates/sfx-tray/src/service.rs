@@ -18,14 +18,20 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use sfx_engine::{Config, StreamConfig, effect_types};
 use sfx_ipc::layout::{
-    LiveCursor, METER_CHANNELS, MODE_ACTIVE, MODE_BYPASS, MODE_FAULTED, MODE_STOPPED, key_hash,
+    COST_BLOCK_US_WORD, COST_LATENCY_WORD, COST_MAX_STAGES, COST_REQUEST_WORD, COST_SEQUENCE_WORD,
+    COST_STAGE_COUNT_WORD, COST_STAGES_WORD, COST_TOTAL_PPM_WORD, COST_VERSION_WORD,
+    COST_WORDS_PER_STAGE, COST_WORST_US_WORD, LiveCursor, METER_CHANNELS, MODE_ACTIVE, MODE_BYPASS,
+    MODE_FAULTED, MODE_STOPPED, SPECTRUM_BANDS, SPECTRUM_INPUT_WORD, SPECTRUM_LOW_HZ,
+    SPECTRUM_OUTPUT_WORD, SPECTRUM_PER_OCTAVE, SPECTRUM_REQUEST_WORD, SPECTRUM_SEQUENCE_WORD,
+    SPECTRUM_VERSION_WORD, key_hash,
 };
 use sfx_ipc::paths::{self, DEFAULT_ENDPOINT, normalize_endpoint_id};
 use sfx_ipc::protocol::{
-    ClearResult, ConfigGetResult, ConfigSetParams, ConfigSetResult, DeviceEntry, DeviceResetResult,
-    DevicesResult, EffectTypesResult, EndpointStatus, EngineState, LiveValue, Meters, ParamsResult,
-    PresetApplied, PresetEntry, PresetParams, PresetsResult, REVISION_NONE, Request, Response,
-    SaveParams, SaveResult, SaveTarget, SetParams, SetResult, StatusResult, code, method,
+    ClearResult, ConfigGetResult, ConfigSetParams, ConfigSetResult, CostResult, DeviceEntry,
+    DeviceResetResult, DevicesResult, EffectTypesResult, EndpointStatus, EngineState, LiveValue,
+    Meters, ParamsResult, PresetApplied, PresetEntry, PresetParams, PresetsResult, REVISION_NONE,
+    Request, Response, SaveParams, SaveResult, SaveTarget, SetParams, SetResult, SpectrumResult,
+    StageCostEntry, StatusResult, code, method,
 };
 use sfx_ipc::{IpcError, SharedFile};
 
@@ -162,6 +168,14 @@ impl Service {
         let params = &request.params;
         let outcome = match request.method.as_str() {
             method::STATUS => self.status(endpoint).map(|r| Response::success(id, &r)),
+            method::SPECTRUM => self
+                .target(endpoint)
+                .and_then(|t| self.spectrum(&t))
+                .map(|r| Response::success(id, &r)),
+            method::COST => self
+                .target(endpoint)
+                .and_then(|t| self.cost(&t))
+                .map(|r| Response::success(id, &r)),
             method::DEVICES => self.devices().map(|r| Response::success(id, &r)),
             method::PARAMS => self
                 .target(endpoint)
@@ -454,6 +468,91 @@ impl Service {
             })
             .collect();
         Ok(StatusResult { endpoints })
+    }
+
+    /// Asks the engine for the spectrum (bumping the request counter it watches) and returns
+    /// what it wrote last. The first answers after a long pause are the old picture; the
+    /// sequence number tells a client when the new one arrives.
+    fn spectrum(&self, target: &Target) -> Result<SpectrumResult, Failure> {
+        let file = self.open(&target.id).map_err(|_| {
+            (
+                code::ENGINE_NOT_RUNNING,
+                "the audio engine has not started yet".to_string(),
+            )
+        })?;
+        let words = &file.block().spectrum;
+        words[SPECTRUM_REQUEST_WORD].fetch_add(1, AcqRel);
+        let version = words[SPECTRUM_VERSION_WORD].load(Acquire);
+        if version == 0 {
+            return Ok(SpectrumResult {
+                version: 0,
+                sequence: 0,
+                low_hz: SPECTRUM_LOW_HZ,
+                bands_per_octave: SPECTRUM_PER_OCTAVE as u32,
+                input_db: Vec::new(),
+                output_db: Vec::new(),
+            });
+        }
+        let bands = |first: usize| -> Vec<f32> {
+            words[first..first + SPECTRUM_BANDS]
+                .iter()
+                .map(|word| f32::from_bits(word.load(Acquire)))
+                .collect()
+        };
+        Ok(SpectrumResult {
+            version,
+            sequence: words[SPECTRUM_SEQUENCE_WORD].load(Acquire),
+            low_hz: SPECTRUM_LOW_HZ,
+            bands_per_octave: SPECTRUM_PER_OCTAVE as u32,
+            input_db: bands(SPECTRUM_INPUT_WORD),
+            output_db: bands(SPECTRUM_OUTPUT_WORD),
+        })
+    }
+
+    /// Asks the engine to measure what the chain costs (bumping the request counter it watches)
+    /// and returns the figures it wrote last, like `spectrum`.
+    fn cost(&self, target: &Target) -> Result<CostResult, Failure> {
+        let file = self.open(&target.id).map_err(|_| {
+            (
+                code::ENGINE_NOT_RUNNING,
+                "the audio engine has not started yet".to_string(),
+            )
+        })?;
+        let words = &file.block().spectrum;
+        words[COST_REQUEST_WORD].fetch_add(1, AcqRel);
+        let version = words[COST_VERSION_WORD].load(Acquire);
+        let word = |index: usize| words[index].load(Acquire);
+        if version == 0 {
+            return Ok(CostResult {
+                version: 0,
+                sequence: 0,
+                total_ppm: 0,
+                worst_us: 0,
+                block_us: 0,
+                latency_frames: 0,
+                stages: Vec::new(),
+            });
+        }
+        let count = (word(COST_STAGE_COUNT_WORD) as usize).min(COST_MAX_STAGES);
+        let stages = (0..count)
+            .map(|index| {
+                let first = COST_STAGES_WORD + index * COST_WORDS_PER_STAGE;
+                StageCostEntry {
+                    node: word(first).checked_sub(1),
+                    ppm: word(first + 1),
+                    latency_frames: word(first + 2),
+                }
+            })
+            .collect();
+        Ok(CostResult {
+            version,
+            sequence: word(COST_SEQUENCE_WORD),
+            total_ppm: word(COST_TOTAL_PPM_WORD),
+            worst_us: word(COST_WORST_US_WORD),
+            block_us: word(COST_BLOCK_US_WORD),
+            latency_frames: word(COST_LATENCY_WORD),
+            stages,
+        })
     }
 
     fn devices(&self) -> Result<DevicesResult, Failure> {
@@ -1064,6 +1163,111 @@ mod tests {
             fixture.error_code("dance", Value::Null),
             code::UNKNOWN_METHOD
         );
+    }
+
+    #[test]
+    fn cost_without_an_engine_file_says_the_engine_is_not_running() {
+        let fixture = Fixture::new("cost-none");
+        assert_eq!(
+            fixture.error_code("cost", Value::Null),
+            code::ENGINE_NOT_RUNNING
+        );
+    }
+
+    #[test]
+    fn cost_of_an_engine_without_it_has_version_zero_and_still_counts_the_request() {
+        let fixture = Fixture::new("cost-old").with_config(CONFIG);
+        let _engine = FakeEngine::start(&fixture.engine_file());
+        let result: CostResult = fixture.result("cost", Value::Null);
+        assert_eq!(result.version, 0);
+        assert!(result.stages.is_empty());
+        let shared = SharedFile::open_existing(&fixture.engine_file()).unwrap();
+        assert_eq!(shared.block().spectrum[COST_REQUEST_WORD].load(Acquire), 1);
+    }
+
+    #[test]
+    fn cost_returns_the_figures_the_engine_wrote_stage_by_stage() {
+        let fixture = Fixture::new("cost-live").with_config(CONFIG);
+        let _engine = FakeEngine::start(&fixture.engine_file());
+        let shared = SharedFile::open_existing(&fixture.engine_file()).unwrap();
+        let words = &shared.block().spectrum;
+        words[COST_VERSION_WORD].store(1, Release);
+        words[COST_SEQUENCE_WORD].store(4, Release);
+        words[COST_STAGE_COUNT_WORD].store(2, Release);
+        words[COST_TOTAL_PPM_WORD].store(6_000, Release);
+        words[COST_WORST_US_WORD].store(60, Release);
+        words[COST_BLOCK_US_WORD].store(10_000, Release);
+        words[COST_LATENCY_WORD].store(0, Release);
+        // The first stage is the headroom (no node), the second comes from node 2.
+        words[COST_STAGES_WORD + 1].store(1_000, Release);
+        words[COST_STAGES_WORD + COST_WORDS_PER_STAGE].store(3, Release);
+        words[COST_STAGES_WORD + COST_WORDS_PER_STAGE + 1].store(4_000, Release);
+        words[COST_STAGES_WORD + COST_WORDS_PER_STAGE + 2].store(32, Release);
+
+        let result: CostResult = fixture.result("cost", Value::Null);
+        assert_eq!((result.version, result.sequence), (1, 4));
+        assert_eq!(
+            (result.total_ppm, result.worst_us, result.block_us),
+            (6_000, 60, 10_000)
+        );
+        assert_eq!(
+            result.stages,
+            [
+                StageCostEntry {
+                    node: None,
+                    ppm: 1_000,
+                    latency_frames: 0
+                },
+                StageCostEntry {
+                    node: Some(2),
+                    ppm: 4_000,
+                    latency_frames: 32
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn spectrum_without_an_engine_file_says_the_engine_is_not_running() {
+        let fixture = Fixture::new("spectrum-none");
+        assert_eq!(
+            fixture.error_code("spectrum", Value::Null),
+            code::ENGINE_NOT_RUNNING
+        );
+    }
+
+    #[test]
+    fn spectrum_of_an_engine_without_one_has_version_zero_and_still_counts_the_request() {
+        let fixture = Fixture::new("spectrum-old").with_config(CONFIG);
+        let _engine = FakeEngine::start(&fixture.engine_file());
+        let result: SpectrumResult = fixture.result("spectrum", Value::Null);
+        assert_eq!(result.version, 0);
+        assert!(result.input_db.is_empty() && result.output_db.is_empty());
+        let shared = SharedFile::open_existing(&fixture.engine_file()).unwrap();
+        assert_eq!(
+            shared.block().spectrum[SPECTRUM_REQUEST_WORD].load(Acquire),
+            1
+        );
+    }
+
+    #[test]
+    fn spectrum_returns_the_bands_the_engine_wrote_and_bumps_the_request_counter() {
+        let fixture = Fixture::new("spectrum-live").with_config(CONFIG);
+        let _engine = FakeEngine::start(&fixture.engine_file());
+        let shared = SharedFile::open_existing(&fixture.engine_file()).unwrap();
+        let words = &shared.block().spectrum;
+        words[SPECTRUM_VERSION_WORD].store(1, Release);
+        words[SPECTRUM_SEQUENCE_WORD].store(7, Release);
+        words[SPECTRUM_INPUT_WORD].store((-30.0_f32).to_bits(), Release);
+        words[SPECTRUM_OUTPUT_WORD + SPECTRUM_BANDS - 1].store((-12.5_f32).to_bits(), Release);
+        let result: SpectrumResult = fixture.result("spectrum", Value::Null);
+        assert_eq!((result.version, result.sequence), (1, 7));
+        assert_eq!(result.input_db.len(), SPECTRUM_BANDS);
+        assert_eq!(result.output_db.len(), SPECTRUM_BANDS);
+        assert_eq!(result.input_db[0], -30.0);
+        assert_eq!(result.output_db[SPECTRUM_BANDS - 1], -12.5);
+        let _: SpectrumResult = fixture.result("spectrum", Value::Null);
+        assert_eq!(words[SPECTRUM_REQUEST_WORD].load(Acquire), 2);
     }
 
     #[test]

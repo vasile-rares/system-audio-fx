@@ -17,6 +17,8 @@ pub mod glyph {
     pub const POWER: &str = "\u{E7E8}";
     pub const DELETE: &str = "\u{E74D}";
     pub const CHECK: &str = "\u{E73E}";
+    pub const UNDO: &str = "\u{E7A7}";
+    pub const REDO: &str = "\u{E7A6}";
 }
 
 /// Digits of one width, so a value does not shake while it is dragged.

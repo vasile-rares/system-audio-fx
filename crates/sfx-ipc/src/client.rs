@@ -14,10 +14,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::protocol::{
-    ClearResult, ConfigGetResult, ConfigSetParams, ConfigSetResult, DeviceResetResult,
+    ClearResult, ConfigGetResult, ConfigSetParams, ConfigSetResult, CostResult, DeviceResetResult,
     DevicesResult, EffectTypesResult, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION, ParamsResult,
     PresetApplied, PresetParams, PresetsResult, Request, Response, SaveParams, SaveResult,
-    SetParams, SetResult, StatusResult, method,
+    SetParams, SetResult, SpectrumResult, StatusResult, method,
 };
 
 /// Windows says this when every instance of the pipe is serving someone; the server makes a new
@@ -134,6 +134,14 @@ impl PipeClient {
 
     pub fn status(&mut self) -> Result<StatusResult, ClientError> {
         self.call(method::STATUS, &Value::Null)
+    }
+
+    pub fn cost(&mut self) -> Result<CostResult, ClientError> {
+        self.call(method::COST, &Value::Null)
+    }
+
+    pub fn spectrum(&mut self) -> Result<SpectrumResult, ClientError> {
+        self.call(method::SPECTRUM, &Value::Null)
     }
 
     pub fn params(&mut self) -> Result<ParamsResult, ClientError> {

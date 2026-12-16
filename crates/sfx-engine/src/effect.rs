@@ -115,6 +115,10 @@ pub trait Effect: Send {
         0
     }
 
+    /// Called once, off the hot path, after this effect panicked and the APO went into permanent
+    /// bypass: a chance to say so (the engine marks its shared memory as faulted). Must not panic.
+    fn on_fault(&mut self) {}
+
     /// Applies a change prepared on the control thread. Runs on the audio thread: no
     /// allocation, no locks, no trigonometry. A change meant for another kind of effect, or
     /// for a band that does not exist, is ignored. Effects without live changes keep this

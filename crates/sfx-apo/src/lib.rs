@@ -18,6 +18,7 @@
 
 mod aggregate;
 pub mod com;
+mod cost;
 pub mod dll;
 pub mod endpoint;
 pub mod engine;
@@ -26,4 +27,5 @@ mod live;
 mod log;
 pub mod paths;
 pub mod processor;
+mod spectrum;
 mod timing;

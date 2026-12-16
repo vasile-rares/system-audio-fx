@@ -18,6 +18,50 @@ pub const METER_CHANNELS: usize = 8;
 /// Words reserved for the spectrum samples of M6.
 pub const SPECTRUM_WORDS: usize = 1024;
 
+/// What the engine writes in `SPECTRUM_VERSION_WORD`; 0 (never written) means an engine without a
+/// spectrum (D-83).
+pub const SPECTRUM_VERSION: u32 = 1;
+/// The spectrum's bands: 1/12 octave, the first one centred on `SPECTRUM_LOW_HZ`, up to 20.5 kHz.
+pub const SPECTRUM_BANDS: usize = 121;
+pub const SPECTRUM_LOW_HZ: f32 = 20.0;
+pub const SPECTRUM_PER_OCTAVE: usize = 12;
+/// A counter the tray raises each time a window asks; the engine computes while it moves.
+pub const SPECTRUM_REQUEST_WORD: usize = 0;
+pub const SPECTRUM_VERSION_WORD: usize = 1;
+/// Raised by the engine after each new set of bands.
+pub const SPECTRUM_SEQUENCE_WORD: usize = 2;
+/// The bands as `f32` bits in dB below full scale, then those of the output.
+pub const SPECTRUM_INPUT_WORD: usize = 8;
+pub const SPECTRUM_OUTPUT_WORD: usize = SPECTRUM_INPUT_WORD + SPECTRUM_BANDS;
+const _: () = assert!(SPECTRUM_OUTPUT_WORD + SPECTRUM_BANDS <= SPECTRUM_WORDS);
+
+/// What the engine writes in `COST_VERSION_WORD`; 0 means an engine that cannot say what the chain
+/// costs (D-85). The cost words live in the same reserved area, after the spectrum's.
+pub const COST_VERSION: u32 = 1;
+/// Effects with a figure of their own; the engine times no more than this.
+pub const COST_MAX_STAGES: usize = 16;
+pub const COST_BASE: usize = 512;
+/// Raised by the tray each time a window asks; the engine times the chain while it moves.
+pub const COST_REQUEST_WORD: usize = COST_BASE;
+pub const COST_VERSION_WORD: usize = COST_BASE + 1;
+/// Raised by the engine after each new set of figures.
+pub const COST_SEQUENCE_WORD: usize = COST_BASE + 2;
+pub const COST_STAGE_COUNT_WORD: usize = COST_BASE + 3;
+/// The whole chain's share of one core, in parts per million (1_000_000 is a full core).
+pub const COST_TOTAL_PPM_WORD: usize = COST_BASE + 4;
+/// The longest block, in microseconds.
+pub const COST_WORST_US_WORD: usize = COST_BASE + 5;
+/// How long a block of audio lasts, in microseconds: the time one block may take.
+pub const COST_BLOCK_US_WORD: usize = COST_BASE + 6;
+/// The latency of the whole chain, in frames.
+pub const COST_LATENCY_WORD: usize = COST_BASE + 7;
+/// Then, for each stage: the config node it comes from plus one (0: none), its share in parts
+/// per million, its latency in frames.
+pub const COST_STAGES_WORD: usize = COST_BASE + 16;
+pub const COST_WORDS_PER_STAGE: usize = 3;
+const _: () = assert!(COST_BASE >= SPECTRUM_OUTPUT_WORD + SPECTRUM_BANDS);
+const _: () = assert!(COST_STAGES_WORD + COST_MAX_STAGES * COST_WORDS_PER_STAGE <= SPECTRUM_WORDS);
+
 /// The table is full and the key is not in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TableFull;

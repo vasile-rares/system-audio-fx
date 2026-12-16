@@ -10,7 +10,9 @@
 
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 
-use crate::{AudioBuffer, Change, Graph, StreamConfig};
+use std::time::Instant;
+
+use crate::{AudioBuffer, Change, CostWriter, Graph, StreamConfig, TapWriter};
 
 /// Length of the crossfade between the old and the new graph.
 const FADE_MS: f64 = 20.0;
@@ -124,6 +126,12 @@ pub struct Runner {
     scratch: Vec<f32>,
     stats: RunnerStats,
     levels: Levels,
+    /// Where the samples for the spectrum go while a window wants them (D-83).
+    tap: Option<TapWriter>,
+    /// Where the timings go while a window wants them (D-85).
+    cost: Option<CostWriter>,
+    /// The graph in use changed since `cost` was told what its stages are.
+    cost_stale: bool,
 }
 
 /// The control-thread end: hands new graphs to the `Runner` and frees the old ones.
@@ -202,6 +210,9 @@ impl Runner {
             scratch: vec![0.0; max_samples],
             stats: RunnerStats::default(),
             levels: Levels::default(),
+            tap: None,
+            cost: None,
+            cost_stale: true,
         };
         (
             runner,
@@ -210,6 +221,12 @@ impl Runner {
                 from_audio,
             },
         )
+    }
+
+    /// Lets the runner copy its input and output to the spectrum while the reader asks for it.
+    /// Call it before the audio starts: it replaces any earlier tap.
+    pub fn set_spectrum_tap(&mut self, tap: TapWriter) {
+        self.tap = Some(tap);
     }
 
     pub fn stats(&self) -> RunnerStats {
@@ -243,22 +260,51 @@ impl Runner {
         }
     }
 
+    /// Lets the runner time its blocks and effects while the reader asks for it.
+    pub fn set_cost_tap(&mut self, cost: CostWriter) {
+        self.cost = Some(cost);
+        self.cost_stale = true;
+    }
+
     fn process_piece(&mut self, block: &mut [f32]) {
+        let timed = self.cost.as_ref().is_some_and(CostWriter::wanted);
+        let started = timed.then(Instant::now);
+        if timed && self.cost_stale {
+            if let (Some(cost), Some(current)) = (self.cost.as_ref(), self.current.as_ref()) {
+                cost.describe(current);
+            }
+            self.cost_stale = false;
+        }
+        self.process_piece_measured(block, timed);
+        if let (Some(started), Some(cost)) = (started, self.cost.as_ref()) {
+            let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            cost.add_block(ns, (block.len() / self.stream.channels.max(1)) as u64);
+        }
+    }
+
+    fn process_piece_measured(&mut self, block: &mut [f32], timed: bool) {
+        let channels = self.stream.channels;
+        let tapping = self.tap.as_ref().is_some_and(TapWriter::wanted);
+        if tapping && let Some(tap) = self.tap.as_mut() {
+            tap.push_input(block, channels);
+        }
         // Skipped silence stays silent, so there is nothing to measure.
         if self.silent && block.iter().all(|&sample| sample == 0.0) {
             self.levels = Levels::default();
-            self.process_piece_unmetered(block);
-            return;
+            self.process_piece_unmetered(block, timed);
+        } else {
+            let levels = &mut self.levels;
+            measure(block, channels, &mut levels.in_peak, &mut levels.in_rms);
+            self.process_piece_unmetered(block, timed);
+            let levels = &mut self.levels;
+            measure(block, channels, &mut levels.out_peak, &mut levels.out_rms);
         }
-        let channels = self.stream.channels;
-        let levels = &mut self.levels;
-        measure(block, channels, &mut levels.in_peak, &mut levels.in_rms);
-        self.process_piece_unmetered(block);
-        let levels = &mut self.levels;
-        measure(block, channels, &mut levels.out_peak, &mut levels.out_rms);
+        if tapping && let Some(tap) = self.tap.as_mut() {
+            tap.push_output(block, channels);
+        }
     }
 
-    fn process_piece_unmetered(&mut self, block: &mut [f32]) {
+    fn process_piece_unmetered(&mut self, block: &mut [f32], timed: bool) {
         self.stats.blocks += 1;
         self.take_messages();
 
@@ -282,10 +328,10 @@ impl Runner {
             fading = true;
             scratch.copy_from_slice(dry);
             if let Some(old) = fade.from.as_mut() {
-                run(old, scratch, channels);
+                run(old, scratch, channels, None);
             }
             if let Some(new) = self.current.as_mut() {
-                run(new, block, channels);
+                run(new, block, channels, self.cost.as_ref().filter(|_| timed));
             }
             mix(block, scratch, fade.pos, self.fade_frames, channels);
             fade.pos += n / channels;
@@ -294,7 +340,12 @@ impl Runner {
                 self.stats.skipped_silent += 1;
                 return;
             }
-            run(current, block, channels);
+            run(
+                current,
+                block,
+                channels,
+                self.cost.as_ref().filter(|_| timed),
+            );
         } else {
             return;
         }
@@ -350,6 +401,7 @@ impl Runner {
         }
 
         let old = self.current.replace(new);
+        self.cost_stale = true;
         // After a trip the old graph is stale; the audio was passing unchanged, so the fade
         // starts from the input.
         let from = if self.tripped {
@@ -429,9 +481,12 @@ impl Runner {
     }
 }
 
-fn run(graph: &mut Graph, samples: &mut [f32], channels: usize) {
+fn run(graph: &mut Graph, samples: &mut [f32], channels: usize, cost: Option<&CostWriter>) {
     if let Ok(mut buf) = AudioBuffer::new(samples, channels) {
-        graph.process(&mut buf);
+        match cost {
+            Some(cost) => graph.process_timed(&mut buf, |stage, ns| cost.add_stage(stage, ns)),
+            None => graph.process(&mut buf),
+        }
     }
 }
 
@@ -974,6 +1029,53 @@ mod tests {
     }
 
     // --- levels for the meters ---
+
+    #[test]
+    fn the_spectrum_tap_gets_the_input_and_the_output_only_while_wanted() {
+        let (mut runner, _sender) = runner_with(Some(gain_graph(-6.0206)));
+        let (writer, mut reader) = crate::spectrum_tap();
+        runner.set_spectrum_tap(writer);
+        let block: Vec<f32> = (0..BLOCK_FRAMES).flat_map(|_| [0.5, 0.5]).collect();
+
+        // Nobody asked: nothing is copied.
+        run_all(&mut runner, &mut block.clone());
+        reader.drain();
+        assert_eq!(reader.filled(), 0);
+
+        reader.set_wanted(true);
+        run_all(&mut runner, &mut block.clone());
+        reader.drain();
+        assert_eq!(reader.filled(), BLOCK_FRAMES);
+        let n = sfx_dsp::spectrum::FFT_SIZE;
+        let (mut input, mut output) = (vec![0.0; n], vec![0.0; n]);
+        reader.copy_windows(&mut input, &mut output);
+        assert!((input[n - 1] - 0.5).abs() < 1e-6);
+        // The preamp halves it.
+        assert!((output[n - 1] - 0.25).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_cost_tap_times_blocks_and_stages_only_while_wanted() {
+        let (mut runner, _sender) = runner_with(Some(gain_graph(-6.0206)));
+        let (writer, mut reader) = crate::cost_tap();
+        runner.set_cost_tap(writer);
+        let block: Vec<f32> = (0..BLOCK_FRAMES).flat_map(|_| [0.5, 0.5]).collect();
+
+        // Nobody asked: nothing is timed.
+        run_all(&mut runner, &mut block.clone());
+        assert_eq!(reader.take().blocks, 0);
+
+        reader.set_wanted(true);
+        run_all(&mut runner, &mut block.clone());
+        run_all(&mut runner, &mut block.clone());
+        let sample = reader.take();
+        assert_eq!(sample.blocks, 2);
+        assert_eq!(sample.frames, 2 * BLOCK_FRAMES as u64);
+        assert!(sample.worst_ns <= sample.total_ns && sample.total_ns > 0);
+        assert_eq!(sample.stages.len(), 1, "one preamp");
+        assert!(sample.stages[0].ns <= sample.total_ns);
+        assert_eq!(sample.latency_frames(), 0);
+    }
 
     #[test]
     fn levels_hold_the_peak_and_rms_of_every_channel_before_and_after_the_graph() {

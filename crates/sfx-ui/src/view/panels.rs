@@ -9,13 +9,16 @@ use gpui::{
     ScrollEvent, StatefulInteractiveElement, Styled, Window, canvas, deferred, div, px,
 };
 use gpui_component::input::{Input, InputState};
+use gpui_component::tooltip::Tooltip;
 use sfx_engine::Node;
 use sfx_ipc::protocol::EngineState;
 use sfx_ui::chain::{Field, band_kind, get, node_kind};
+use sfx_ui::compare::{EQUAL_LOUDNESS_DB, Slot};
+use sfx_ui::cost::{Level, level_of, millis_text, percent_text};
 use sfx_ui::fmt;
 
-use super::paint::{PlotScene, paint_plot};
-use super::{Conn, DraggedNode, Menu, SfxView};
+use super::paint::{PlotScene, SpectrumScene, paint_plot, paint_spectrum};
+use super::{Conn, DraggedNode, Menu, RedoEdit, SfxView, UndoEdit, UseA, UseB};
 use crate::theme::{TEXT_FONT, Tokens, glyph, tabular};
 use crate::widgets::{
     button, faded, icon, icon_button, menu_item, menu_panel, meter_bar, number, primary_button,
@@ -26,6 +29,7 @@ const EFFECT_ROW: f32 = 56.0;
 const IO_ROW: f32 = 76.0;
 const ADD_ROW: f32 = 48.0;
 const LINE_X: f32 = 17.0;
+const SPECTRUM_HEIGHT: f32 = 104.0;
 
 impl SfxView {
     /// A handler that runs `f` and asks for a new frame.
@@ -39,7 +43,59 @@ impl SfxView {
         })
     }
 
+    /// Undo and redo, greyed out when there is nothing to go back or forward to.
+    fn history_buttons(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let one = |id: &'static str, glyph: &'static str, tip: String, enabled: bool| {
+            let hover = t.hover;
+            div()
+                .id(id)
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(32.0))
+                .flex_none()
+                .rounded(px(8.0))
+                .when(enabled, |d| {
+                    d.cursor_pointer().hover(move |style| style.bg(hover))
+                })
+                .child(icon(glyph, 14.0, if enabled { t.text } else { t.faint }))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        };
+        let undo = self.undo_label().map(str::to_string);
+        let redo = self.redo_label().map(str::to_string);
+        let mut undo_button = one(
+            "undo",
+            glyph::UNDO,
+            undo.as_ref().map_or_else(
+                || "Nothing to undo".to_string(),
+                |label| format!("Undo: {label} (Ctrl+Z)"),
+            ),
+            undo.is_some(),
+        );
+        if undo.is_some() {
+            undo_button = undo_button.on_click(Self::on(cx, |this, _, _| this.undo()));
+        }
+        let mut redo_button = one(
+            "redo",
+            glyph::REDO,
+            redo.as_ref().map_or_else(
+                || "Nothing to redo".to_string(),
+                |label| format!("Redo: {label} (Ctrl+Y)"),
+            ),
+            redo.is_some(),
+        );
+        if redo.is_some() {
+            redo_button = redo_button.on_click(Self::on(cx, |this, _, _| this.redo()));
+        }
+        div()
+            .flex()
+            .items_center()
+            .child(undo_button)
+            .child(redo_button)
+    }
+
     fn header(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let online = self.conn == Conn::Online;
         let device_open = self.menu == Some(Menu::Device);
         let preset_open = matches!(self.menu, Some(Menu::Preset | Menu::SaveAs));
         let current_preset = self
@@ -165,6 +221,7 @@ impl SfxView {
                     .items_center()
                     .gap(px(12.0))
                     .child(self.engine_chip(t))
+                    .children(online.then(|| self.history_buttons(t, cx)))
                     .child(
                         div()
                             .relative()
@@ -196,8 +253,105 @@ impl SfxView {
                                 )),
                             )
                             .children(preset_menu),
+                    )
+                    .when(
+                        self.conn == Conn::Online && self.comparing().is_none(),
+                        |row| {
+                            row.child(
+                                button("compare", "A/B", t)
+                                    .on_click(Self::on(cx, |this, _, _| this.start_compare())),
+                            )
+                        },
                     ),
             )
+    }
+
+    /// Under the header while A/B is on: which variant is heard, and how their levels differ.
+    fn compare_strip(&self, t: Tokens, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let compare = self.comparing()?;
+        let heard = compare.active();
+        let mut slot = |slot: Slot| {
+            let on = slot == heard;
+            div()
+                .id(("slot", usize::from(slot == Slot::B)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(48.0))
+                .h(px(30.0))
+                .rounded(px(7.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .cursor_pointer()
+                .when(on, |d| d.bg(t.accent).text_color(t.on_accent))
+                .when(!on, |d| {
+                    let hover = t.hover;
+                    d.text_color(t.muted).hover(move |style| style.bg(hover))
+                })
+                .child(slot.letter())
+                .on_click(Self::on(cx, move |this, _, _| this.select_slot(slot)))
+        };
+        let (level, loud) = match self.b_minus_a_db() {
+            Some(diff) if diff.abs() >= EQUAL_LOUDNESS_DB => {
+                let (louder, other) = if diff > 0.0 { ("B", "A") } else { ("A", "B") };
+                (
+                    format!("{louder} is {:.1} dB louder than {other}", diff.abs()),
+                    true,
+                )
+            }
+            _ => ("A and B are about equally loud".to_string(), false),
+        };
+        Some(
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .gap(px(16.0))
+                .px(px(20.0))
+                .py(px(8.0))
+                .bg(t.rail)
+                .border_b_1()
+                .border_color(t.line)
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(2.0))
+                        .p(px(2.0))
+                        .rounded(px(9.0))
+                        .bg(t.raised)
+                        .border_1()
+                        .border_color(t.line)
+                        .child(slot(Slot::A))
+                        .child(slot(Slot::B)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(div().size(px(8.0)).flex_none().rounded_full().bg(if loud {
+                            t.meter_mid
+                        } else {
+                            t.meter_low
+                        }))
+                        .child(div().child(level))
+                        .when(loud, |row| {
+                            row.child(div().text_color(t.muted).child(
+                                "Louder tends to sound better. Match the level to compare fairly.",
+                            ))
+                        }),
+                )
+                .child(div().text_color(t.faint).child("Ctrl+1 / Ctrl+2"))
+                .child(
+                    button("compare-cancel", "Cancel", t)
+                        .on_click(Self::on(cx, |this, _, _| this.cancel_compare())),
+                )
+                .child(
+                    button("compare-done", "Done", t)
+                        .on_click(Self::on(cx, |this, _, _| this.end_compare())),
+                ),
+        )
     }
 
     fn engine_chip(&self, t: Tokens) -> AnyElement {
@@ -209,14 +363,60 @@ impl SfxView {
             (Conn::Online, Some(EngineState::NotRunning)) => (t.faint, "Waiting for audio"),
             _ => return div().into_any_element(),
         };
-        div()
+        let status = div()
             .flex()
             .items_center()
+            .justify_end()
             .gap(px(8.0))
-            .text_color(t.muted)
             .child(div().size(px(8.0)).rounded_full().bg(colour))
-            .child(text)
+            .child(text);
+        div()
+            .flex()
+            .flex_col()
+            .items_end()
+            .text_color(t.muted)
+            .child(status)
+            .children(self.cost_line(t))
             .into_any_element()
+    }
+
+    /// The small line under the status: what the chain costs and delays (D-85). Nothing while
+    /// the engine gives no recent figures.
+    fn cost_line(&self, t: Tokens) -> Option<impl IntoElement> {
+        let now = Instant::now();
+        let percent = self.cost.total_percent(now)?;
+        let (worst, budget) = self.cost.worst_and_budget_ms(now)?;
+        let delay = self.cost.latency_ms(now, self.sample_rate())?;
+        let colour = |level| match level {
+            Level::Fine => t.faint,
+            Level::Warn => t.meter_mid,
+            Level::High => t.meter_high,
+        };
+        let peak = if budget > 0.0 && worst >= budget {
+            t.meter_high
+        } else {
+            t.faint
+        };
+        Some(
+            div()
+                .flex()
+                .gap(px(6.0))
+                .text_size(px(11.5))
+                .text_color(t.faint)
+                .child(
+                    div()
+                        .text_color(colour(level_of(percent)))
+                        .child(format!("{} CPU", percent_text(percent))),
+                )
+                .child("\u{b7}")
+                .child(div().text_color(peak).child(format!(
+                    "peak {} of {} ms",
+                    millis_text(worst),
+                    millis_text(budget)
+                )))
+                .child("\u{b7}")
+                .child(format!("delay {} ms", millis_text(delay))),
+        )
     }
 
     // --- the signal path ---
@@ -371,6 +571,7 @@ impl SfxView {
                         t.muted
                     })),
             )
+            .child(self.node_cost(i, bypassed, t))
             .child(
                 icon_button(
                     ("bypass", i),
@@ -400,6 +601,31 @@ impl SfxView {
                 bypassed,
             ))
             .child(body)
+    }
+
+    /// The share of one core this effect takes, at the right of its row.
+    fn node_cost(&self, node: usize, bypassed: bool, t: Tokens) -> impl IntoElement {
+        let percent = (!bypassed)
+            .then(|| self.cost.node_percent(node, Instant::now()))
+            .flatten();
+        let (text, colour) = match percent {
+            Some(percent) => (
+                percent_text(percent),
+                match level_of(percent) {
+                    Level::Fine => t.faint,
+                    Level::Warn => t.meter_mid,
+                    Level::High => t.meter_high,
+                },
+            ),
+            None => ("\u{2014}".to_string(), t.faint),
+        };
+        number(text)
+            .flex_none()
+            .w(px(52.0))
+            .flex()
+            .justify_end()
+            .text_size(px(11.5))
+            .text_color(colour)
     }
 
     // --- the editor ---
@@ -488,7 +714,113 @@ impl SfxView {
                     .when(bypassed, |b| b.opacity(0.55))
                     .child(body),
             )
+            .child(self.spectrum_panel(t, cx))
             .into_any_element()
+    }
+
+    /// Before and after of the whole chain (D-83), under the editor of every effect. It has the
+    /// editor's width, so on the EQ it lines up in frequency with the curve above.
+    fn spectrum_panel(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover = t.hover;
+        let now = Instant::now();
+        let outdated = self.spectrum_seen && !self.spectrum.available();
+        let waiting = self.spectrum.waiting(now);
+        let swatch = |colour, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.0))
+                .text_color(t.muted)
+                .child(div().size(px(8.0)).rounded_full().bg(colour))
+                .child(label)
+        };
+        let header = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(16.0))
+            .child(div().font_weight(FontWeight::SEMIBOLD).child("Spectrum"))
+            .child(div().text_color(t.muted).child("whole chain"))
+            .child(div().flex_1())
+            .when(self.spectrum_on, |row| {
+                row.child(swatch(t.muted, "Before"))
+                    .child(swatch(t.accent, "After"))
+            })
+            .child(
+                div()
+                    .id("spectrum-toggle")
+                    .flex()
+                    .items_center()
+                    .h(px(28.0))
+                    .px(px(10.0))
+                    .rounded(px(8.0))
+                    .text_color(t.muted)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover))
+                    .child(if self.spectrum_on { "Hide" } else { "Show" })
+                    .on_click(Self::on(cx, |this, _, _| this.toggle_spectrum())),
+            );
+
+        let body = self.spectrum_on.then(|| {
+            let scene = SpectrumScene {
+                band_hz: (0..self.spectrum.input(now).len())
+                    .map(|band| self.spectrum.band_hz(band))
+                    .collect(),
+                input: if waiting || outdated {
+                    Vec::new()
+                } else {
+                    self.spectrum.input(now)
+                },
+                output: if waiting || outdated {
+                    Vec::new()
+                } else {
+                    self.spectrum.output(now)
+                },
+                tokens: t,
+            };
+            let note = if outdated {
+                Some("Update the audio engine to see the spectrum.")
+            } else if waiting {
+                Some("Waiting for audio")
+            } else {
+                None
+            };
+            div()
+                .relative()
+                .flex_none()
+                .h(px(SPECTRUM_HEIGHT))
+                .rounded(px(12.0))
+                .overflow_hidden()
+                .bg(t.plot)
+                .border_1()
+                .border_color(t.line)
+                .child(
+                    canvas(
+                        |bounds, _, _| bounds,
+                        move |_, bounds, window, _| paint_spectrum(bounds, &scene, window),
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .children(note.map(|text| {
+                    div()
+                        .absolute()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(t.faint)
+                        .child(text)
+                }))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap(px(8.0))
+            .child(header)
+            .children(body)
     }
 
     fn empty_chain(&self, t: Tokens, cx: &mut Context<Self>) -> impl IntoElement {
@@ -532,7 +864,7 @@ impl SfxView {
             .id("plot")
             .relative()
             .flex_1()
-            .min_h(px(200.0))
+            .min_h(px(130.0))
             .rounded(px(12.0))
             .overflow_hidden()
             .bg(t.plot)
@@ -952,6 +1284,8 @@ impl Render for SfxView {
         div()
             .relative()
             .size_full()
+            .track_focus(&self.focus)
+            .key_context(super::WINDOW_CONTEXT)
             .flex()
             .flex_col()
             .bg(t.window)
@@ -959,6 +1293,22 @@ impl Render for SfxView {
             .font_family(TEXT_FONT)
             .text_size(px(13.5))
             .font_features(tabular())
+            .on_action(cx.listener(|this, _: &UseA, _, cx| {
+                this.select_slot(Slot::A);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &UseB, _, cx| {
+                this.select_slot(Slot::B);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &UndoEdit, _, cx| {
+                this.undo();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &RedoEdit, _, cx| {
+                this.redo();
+                cx.notify();
+            }))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
                 if this.dragging() {
                     this.drag_to(event.position);
@@ -982,6 +1332,7 @@ impl Render for SfxView {
                 }),
             )
             .child(self.header(t, cx))
+            .children(self.compare_strip(t, cx))
             .when(self.engine_outdated(), |page| page.child(outdated_strip(t)))
             .child(
                 div()

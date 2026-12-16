@@ -5468,6 +5468,7 @@ name = "sfx-apo"
 version = "0.1.0"
 dependencies = [
  "embed-resource",
+ "sfx-dsp",
  "sfx-engine",
  "sfx-ipc",
  "windows 0.101.0",

@@ -5,8 +5,12 @@
 
 pub mod catalog;
 pub mod chain;
+pub mod compare;
+pub mod cost;
 pub mod engine;
 pub mod fmt;
+pub mod history;
 pub mod link;
 pub mod meter;
 pub mod plot;
+pub mod spectrum;

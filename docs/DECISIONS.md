@@ -1347,6 +1347,134 @@ file changes just by looking at it, and a shared `config.json` would be rewritte
 window), a separate "make live" button (one more thing to find for no gain). **Checked:** a unit test
 (ids appear, existing ones stay, the same edit becomes `Live`, a second call changes nothing).
 
+## D-83 · M6: the spectrum before and after the whole chain, computed in the engine
+
+**Decision:** one spectrum for the input of the chain and one for its output (the left and right sum, so
+the same two points the meters read), shown in a panel under the editor of every effect, titled as the
+whole chain; on the EQ it lines up in frequency with the curve above it. It is computed **in the
+engine**, not in the window: the audio thread only copies the mono sum into two lock-free rings while the
+spectrum is wanted (a copy, no more); the control thread of the APO runs a 4096-point FFT every 50 ms
+and writes 121 bands (1/12 octave from 20 Hz) per signal, as dB, into the reserved words of the shared
+memory (a request counter, a version, a sequence number, then the bands; four bytes per band fit in
+the 4 KB). The tray's new `spectrum` method bumps the request counter and reads the bands; the engine
+computes only while the counter has moved in the last second, so a closed or frozen window costs
+nothing. The window smooths in time (rise at once, fall about 24 dB/s), adds a tilt of 4.5 dB per octave
+around 1 kHz so music reads flat, and draws on a fixed scale of about -90 to -6 dBFS. The panel can be
+hidden (on by default); an engine without the spectrum (version word 0) gets a line saying to update it.
+This changes D-75 and the notes that said "FFT in the interface": 4 KB hold about 512 samples per
+signal, 94 Hz between bins, which blurs the bass. **Rejected:** FFT on the audio thread (breaks its
+rules), raw samples to the window with a bigger shared block (a new `LAYOUT_VERSION` would make an old
+DLL and a new tray unable to talk, as with the config format in D-81), a spectrum per effect (a copy
+after every effect, all the time, and graph changes; later if wanted), left and right apart, an
+auto-scaled axis (a louder output would not look louder), an overlay only on the EQ plot (it is not the
+EQ's spectrum when the chain has other effects). **Checked:** a sine through the analyzer reads in its own band and 70 dB lower 36 bands away; through the
+tap and the APO side a 996 Hz sine reads -6.02 dB before and -12.04 dB after a -6 dB chain; the tap
+takes samples only while wanted, drops them when full and never allocates on the audio thread; the
+tray's `spectrum` and the window's link are tested over a real pipe and a fake engine file; the panel
+was looked at with screenshots (light and dark, EQ and preamp) against `examples/dev_tray.rs`, which
+now moves a fake spectrum. Run on the desktop after `sfx-install-service update`: the owner reported that the spectrum works on real audio. Details settled while building: the tray's answer for
+an engine without the spectrum is `version: 0` with no bands (the window says to update it), a file
+that does not exist is `engine_not_running`, and the window shows "Waiting for audio" when the input is
+silent or no new picture came for a second.
+
+## D-84 · M6: A/B between two variants of the chain, kept in the window
+
+**Decision:** an "A/B" button in the header starts a comparison: B is a copy of the chain as it is, A is
+heard. A strip under the header shows an A | B switch (also Ctrl+1 and Ctrl+2, anywhere in the window),
+how much louder one variant is estimated to be than the other, "Done", which keeps the variant that
+is heard and drops the other, and "Cancel", which goes back to A (the chain as it was before the
+comparison, plus what was edited in A) and drops B (added after the owner's first listening). The chain being edited is always the heard one, so every screen, the meters
+and the spectrum work on it as before; the other variant waits in the window's memory and is swapped in
+(`sfx-ui::compare`). Switching sends the whole chain with `config_set` (the engine glides or crossfades,
+no click), so the config file on disk is always the heard variant and closing the window leaves that one
+in place. Nothing is saved for A/B itself: it is lost when the window closes. A preset applied or saved
+during A/B goes to the heard variant (preset against "my own" is the typical use); another device, a
+reconnect or a change by something else (a rule per application, `sfx-ctl`) ends A/B with a message
+instead of writing over it. **Level:** the strip shows the estimated difference and turns amber above
+0.5 dB with a hint that louder tends to sound better; it does not correct anything. The estimate is
+`Config::estimated_gain_db` in `sfx-engine`: preamps, EQ curves and the automatic headroom added up
+(headroom matters: a boost makes the engine cut the whole chain), averaged with the same weight for
+every octave between 50 Hz and 10 kHz, as pink noise spreads its energy. It comes from the settings, not
+from the music, so it is stable and shown before you switch. **Rejected:** an "original vs processed"
+switch only (that is the bypass); a preset as a fixed B; two slots that always exist (a control for
+people who do not want it, and B undefined); slots saved on disk (a format, state in the tray, and the
+rules per application rewriting the config under it); automatic loudness matching (needs loudness
+measurement in the engine, M7 material); a difference measured from the output meters (it jumps with the
+song and appears only after both were heard); a global hotkey from the tray (a new tray action and the
+tray would have to know B). **Checked:** the estimate is tested (empty chain 0, a preamp is its gain,
+a bypassed node does not count, a boost costs its automatic headroom, bass below 50 Hz counts less than
+the middle); the slots are tested (B starts as a copy, each variant keeps its edits across switches, the
+revision stays, the difference is B minus A whichever is heard); looked at with screenshots against
+`examples/dev_tray.rs` (switching by click and by Ctrl+1 / Ctrl+2, the louder text). The shortcuts needed
+a focus handle on the window's root: an action only reaches a view that is in the path of the focused
+element. Not run on the desktop with real audio yet; no DLL update is needed, only the new tray and
+window.
+
+## D-85 · M6: what the chain costs and delays, measured only while a window looks
+
+**Decision:** the header's status shows a small second line, `0.64 % CPU · peak 0.09 of 10 ms · delay
+0 ms`, and each effect in the signal path shows its own share of one core at the right of its row
+(`-` for one the engine left out: bypassed or neutral). The figures are the engine's average over about
+half a second, plus the longest block and the time a block has; nothing is smoothed again in the window.
+A share is amber above 2 % (the project's target for a typical chain) and red above 10 %; the peak turns
+red only when one block took as long as the audio it held (that is a dropout). **How:** the `Runner` times
+its blocks, and each effect inside the `Graph` (`process_timed`, two clock reads per effect), only while a
+shared flag is set, and adds nanoseconds to atomic counters (`sfx-engine::cost`). The APO's control thread
+(`CostSide`, like the spectrum's side in D-83) sets the flag while the tray's request counter moves, every
+500 ms takes the counters and writes parts per million of a core (a finer unit than the old
+`cpu_permille`, which stays unused), the longest block, the block length, the latency in frames and, for
+each effect, the config node it comes from, its share and its latency, into reserved words of the shared
+memory (a second block after the spectrum's; `LAYOUT_VERSION` unchanged). The tray's new `cost` method
+bumps the counter and reads them; the window asks twice a second. The compiler now records which config
+node each stage comes from (`Graph::node_of`): nodes it drops (neutral, bypassed) have no stage, merged
+preamps count for the first, and the automatic headroom belongs to no node, so it is in the total only.
+**Latency** is the sum of the effects' `latency_samples()`; all of today's effects have none, so it reads
+0 ms until M7. **`MODE_FAULTED`:** `Effect::on_fault()` (new, does nothing by default) is called once after
+a caught panic; the engine uses it to write `MODE_FAULTED`, and the window's existing red "Passing audio
+through" shows. An engine without this (version word 0) shows no figures. **Rejected:** timing all the time
+(two clock reads per effect on every block even with the window closed); the APO's old whole-block
+`Timing` for the total (it lives in the COM layer, out of the runner's reach, and is read only at
+unlock), so the total is timed by the runner too and covers its own work (meters, fades); only a total in
+the header (does not say which effect is dear, useless once M7 brings heavy ones); only the average (hides
+the one long block that makes a click); a latency figure left out until an effect has one (the wiring
+would be untested when M7 needs it). **Checked:** the timing tap is tested (nothing counted until
+asked, a stage past the limit is ignored, describing a new graph drops the old counts, the share of a core
+is work over audio time); the runner times blocks and the one stage only while wanted; the compiler's
+node for each stage is tested (headroom joins the next preamp, dropped and merged nodes); the APO side
+turns 6 ms of work in one second of audio into 6000 ppm and the stage's 4000, at most every 500 ms, and
+lets the request expire; the tray's `cost` and the window's link are tested over a fake engine file and a
+real pipe; a panic reaches `on_fault` once and `MODE_FAULTED` is written. The header and the rows were
+looked at with screenshots against `examples/dev_tray.rs`, which now writes fake figures. Run on the
+desktop after `sfx-install-service update`: the owner reported that the figures work.
+
+## D-86 · M6: undo and redo of the chain, a step per gesture, kept in the window
+
+**Decision:** Ctrl+Z undoes and Ctrl+Y (or Ctrl+Shift+Z) redoes the last change to the chain; two
+buttons in the header do the same, grey when there is nothing to go to, with a tooltip naming the step
+("Undo: moved a band (Ctrl+Z)"), and a notice after each ("Undid: moved a band"). **A step is a gesture:**
+a whole drag (from press to release), a typed value, a reset, an add / remove / move / bypass, a changed
+band type; quick turns of the wheel on a Q (less than 0.5 s apart) are one step. A preset applied from the
+menu is one step too (the chain comes back whole from the tray, so the step is closed when it arrives).
+Undoing selects the effect and band the step touched. **How:** `sfx-ui::history` keeps whole copies of
+the `Config` (a few KB each, 100 steps at most): a step holds the chain as it was before the gesture and
+the selection then; going back swaps it with the chain being edited and sends the whole chain to the tray
+like any structural change (`switched`). A gesture that changed nothing is not a step; a new step empties
+redo. **A/B (D-84):** each variant has its own history, swapped together with the chain; switching is not a
+step; Done keeps the history of the variant kept, Cancel that of A. **Cleared** on another device, a new
+read of the settings, a change from outside, and when the window closes (not saved to disk). The keys are
+bound in a context `SfxWindow && !Input`, so in a text field Ctrl+Z still undoes the text.
+**Rejected:** one step per value sent to the engine (a drag would be dozens of steps); undo only for
+structure changes (typed values and drags are most of the edits); inverse commands instead of copies (one
+inverse per kind of edit to write and keep right, for a saving of a few KB); one history across A and B
+(undoing in A would change B's chain, or the other way round); a history saved on disk (a file and
+rules for when it no longer fits the chain); keys that also work inside a text field (the field's own
+undo would never be reachable). **Checked:** the history is tested (undo and redo give back the right
+chain, a gesture without change is not a step, a new step empties redo, merging of quick steps and the
+pause that ends it, the 100-step limit, clearing); on `examples/dev_tray.rs` with screenshots: a drag is
+one step and Ctrl+Z / Ctrl+Y move the fader and the figure back and forth, Ctrl+Z inside the gain field
+undoes the text and leaves the chain, A and B show separate histories. Run on the desktop with the
+release build of `sfx-ui`: the owner tried it and it all works.
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

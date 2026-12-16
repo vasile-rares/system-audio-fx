@@ -1,5 +1,5 @@
 //! A stand-in for the tray, for looking at the window without touching the machine: a real
-//! pipe server over a temporary folder, two fake devices and a fake engine that moves the meters.
+//! pipe server over a temporary folder, two fake devices and a fake engine that moves the meters and the spectrum.
 //!
 //! `cargo run -p sfx-ui --example dev_tray`, then `cargo run -p sfx-ui -- --pipe \\.\pipe\sfx-ui-dev`.
 
@@ -11,7 +11,12 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::time::{Duration, Instant};
 
 use sfx_ipc::SharedFile;
-use sfx_ipc::layout::MODE_ACTIVE;
+use sfx_ipc::layout::{
+    COST_BLOCK_US_WORD, COST_LATENCY_WORD, COST_SEQUENCE_WORD, COST_STAGE_COUNT_WORD,
+    COST_STAGES_WORD, COST_TOTAL_PPM_WORD, COST_VERSION, COST_VERSION_WORD, COST_WORST_US_WORD,
+    MODE_ACTIVE, SPECTRUM_BANDS, SPECTRUM_INPUT_WORD, SPECTRUM_LOW_HZ, SPECTRUM_OUTPUT_WORD,
+    SPECTRUM_SEQUENCE_WORD, SPECTRUM_VERSION, SPECTRUM_VERSION_WORD,
+};
 use sfx_tray::devices::{Device, FixedDevices};
 use sfx_tray::server::ServerHandle;
 use sfx_tray::service::{Locations, Service};
@@ -69,8 +74,58 @@ fn main() {
     block.status.channels.store(2, SeqCst);
     println!("fake tray on {PIPE}, files in {}", dir.display());
 
+    let words = &block.spectrum;
+    words[SPECTRUM_VERSION_WORD].store(SPECTRUM_VERSION, SeqCst);
+    words[COST_VERSION_WORD].store(COST_VERSION, SeqCst);
+    let mut last_cost = Instant::now();
     let start = Instant::now();
+    let mut last_spectrum = Instant::now();
     loop {
+        if last_cost.elapsed() >= Duration::from_millis(500) {
+            last_cost = Instant::now();
+            // The headroom, then the three nodes of the config: preamp, eq, balance.
+            let stages: [(u32, u32, u32); 4] = [
+                (0, 800, 0),
+                (1, 600, 0),
+                (
+                    2,
+                    4_200 + (start.elapsed().as_secs_f32().sin() * 800.0) as u32,
+                    0,
+                ),
+                (3, 300, 0),
+            ];
+            words[COST_STAGE_COUNT_WORD].store(stages.len() as u32, SeqCst);
+            for (i, (node, ppm, latency)) in stages.iter().enumerate() {
+                words[COST_STAGES_WORD + i * 3].store(*node, SeqCst);
+                words[COST_STAGES_WORD + i * 3 + 1].store(*ppm, SeqCst);
+                words[COST_STAGES_WORD + i * 3 + 2].store(*latency, SeqCst);
+            }
+            let total: u32 = stages.iter().map(|stage| stage.1).sum();
+            words[COST_TOTAL_PPM_WORD].store(total + 500, SeqCst);
+            words[COST_WORST_US_WORD].store(95, SeqCst);
+            words[COST_BLOCK_US_WORD].store(10_000, SeqCst);
+            words[COST_LATENCY_WORD].store(0, SeqCst);
+            words[COST_SEQUENCE_WORD].fetch_add(1, SeqCst);
+        }
+        if last_spectrum.elapsed() >= Duration::from_millis(50) {
+            last_spectrum = Instant::now();
+            let t = start.elapsed().as_secs_f32();
+            for band in 0..SPECTRUM_BANDS {
+                let octaves = band as f32 / 12.0;
+                let hz = SPECTRUM_LOW_HZ * 2.0_f32.powf(octaves);
+                // Music: loud in the bass, losing 4 dB an octave, with some life in it.
+                let wobble =
+                    5.0 * (t * 3.0 + band as f32 * 0.6).sin() * (t * 0.7 + band as f32).cos();
+                let input =
+                    -22.0 - 4.0 * (hz / 60.0).log2().max(0.0) - 1.0 * (60.0 / hz).log2().max(0.0)
+                        + wobble;
+                let shaped = 4.0 * (-((hz / 60.0).ln()).powi(2)).exp()
+                    - 5.0 * (-((hz / 4000.0).ln() * 3.0).powi(2)).exp();
+                words[SPECTRUM_INPUT_WORD + band].store(input.to_bits(), SeqCst);
+                words[SPECTRUM_OUTPUT_WORD + band].store((input + shaped - 7.0).to_bits(), SeqCst);
+            }
+            words[SPECTRUM_SEQUENCE_WORD].fetch_add(1, SeqCst);
+        }
         block.status.heartbeat.fetch_add(1, SeqCst);
         let t = start.elapsed().as_secs_f32();
         for channel in 0..2 {

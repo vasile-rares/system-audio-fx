@@ -95,6 +95,12 @@ impl Chain {
         &self.config.chain
     }
 
+    /// Trades the chain being edited for `other` (A/B, D-84). The revision stays: it is the
+    /// file's, not the variant's, and the next push starts from it.
+    pub fn swap_config(&mut self, other: &mut Config) {
+        std::mem::swap(&mut self.config, other);
+    }
+
     /// The revision the next `config_set` must start from.
     pub fn revision(&self) -> &str {
         &self.revision

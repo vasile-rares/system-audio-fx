@@ -16,13 +16,20 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 use sfx_ipc::client::{ClientError, PipeClient};
 use sfx_ipc::protocol::{
-    ConfigGetResult, ConfigSetResult, DevicesResult, PresetsResult, StatusResult, code,
+    ConfigGetResult, ConfigSetResult, CostResult, DevicesResult, PresetsResult, SpectrumResult,
+    StatusResult, code,
 };
 
 /// How often the thread looks at the commands when nothing else is due.
 const TICK: Duration = Duration::from_millis(5);
 /// The meters are asked for as often as this at most (the tray's answer takes about 40 ms).
 const STATUS_EVERY: Duration = Duration::from_millis(33);
+/// The spectrum is asked for this often while it is shown; the engine makes a new one about
+/// every 50 ms and the tray answers at once.
+const SPECTRUM_EVERY: Duration = Duration::from_millis(50);
+/// What the chain costs is asked for this often while the window is open; the engine averages
+/// over about this long.
+const COST_EVERY: Duration = Duration::from_millis(500);
 /// How often the config is compared with the one the window shows.
 const CHANGE_CHECK_EVERY: Duration = Duration::from_millis(500);
 const RECONNECT_EVERY: Duration = Duration::from_secs(1);
@@ -45,6 +52,10 @@ pub enum Command {
     ApplyPreset(String),
     /// Saves the sound as a preset of that name.
     SavePreset { name: String, force: bool },
+    /// Starts or stops asking for the spectrum. Asking is what makes the engine compute it.
+    Spectrum(bool),
+    /// Starts or stops asking what the chain costs (D-85). Asking is what makes the engine time.
+    Cost(bool),
 }
 
 /// Everything the window shows, as read from the tray.
@@ -69,6 +80,10 @@ pub enum Event {
     Loaded(Box<Snapshot>),
     /// The meters and the live values.
     Status(Box<StatusResult>),
+    /// The spectrum before and after the chain (only while `Command::Spectrum(true)` is on).
+    Spectrum(Box<SpectrumResult>),
+    /// What the chain costs, as the engine measured it.
+    Cost(Box<CostResult>),
     /// Something else changed the config: this is the new one.
     Changed(Box<ConfigGetResult>),
     Pushed(Box<ConfigSetResult>),
@@ -150,6 +165,15 @@ struct Worker {
     last_connect: Option<Instant>,
     /// The code of the last refusal of `status`, so that a refusal that repeats is said once.
     status_refusal: Option<String>,
+    /// The same for `spectrum`.
+    spectrum_refusal: Option<String>,
+    /// Whether the window shows the spectrum, and when it was asked for last.
+    spectrum_on: bool,
+    last_spectrum: Instant,
+    /// The same for `cost`.
+    cost_refusal: Option<String>,
+    cost_on: bool,
+    last_cost: Instant,
     /// When the last live value was sent, while it has not been saved yet.
     unsaved_since: Option<Instant>,
 }
@@ -168,6 +192,12 @@ impl Worker {
             last_check: now,
             last_connect: None,
             status_refusal: None,
+            spectrum_refusal: None,
+            spectrum_on: false,
+            last_spectrum: now,
+            cost_refusal: None,
+            cost_on: false,
+            last_cost: now,
             unsaved_since: None,
         }
     }
@@ -236,6 +266,21 @@ impl Worker {
                 self.load();
             }
             Command::Live { .. } => {}
+            Command::Spectrum(on) => {
+                self.spectrum_on = on;
+                self.spectrum_refusal = None;
+                // The first one at once, not after the next interval.
+                self.last_spectrum = Instant::now()
+                    .checked_sub(SPECTRUM_EVERY)
+                    .unwrap_or_else(Instant::now);
+            }
+            Command::Cost(on) => {
+                self.cost_on = on;
+                self.cost_refusal = None;
+                self.last_cost = Instant::now()
+                    .checked_sub(COST_EVERY)
+                    .unwrap_or_else(Instant::now);
+            }
             Command::Push { revision, config } => {
                 if let Some(done) =
                     self.call("config_set", |client| client.config_set(&revision, &config))
@@ -309,6 +354,23 @@ impl Worker {
             }
             self.last_status = Instant::now();
         }
+        if self.client.is_some()
+            && self.spectrum_on
+            && self.last_spectrum.elapsed() >= SPECTRUM_EVERY
+        {
+            self.last_spectrum = Instant::now();
+            if let Some(spectrum) = self.call("spectrum", |c| c.spectrum()) {
+                self.spectrum_refusal = None;
+                self.emit(Event::Spectrum(Box::new(spectrum)));
+            }
+        }
+        if self.client.is_some() && self.cost_on && self.last_cost.elapsed() >= COST_EVERY {
+            self.last_cost = Instant::now();
+            if let Some(cost) = self.call("cost", |c| c.cost()) {
+                self.cost_refusal = None;
+                self.emit(Event::Cost(Box::new(cost)));
+            }
+        }
         if self.client.is_some() && self.last_check.elapsed() >= CHANGE_CHECK_EVERY {
             self.last_check = Instant::now();
             self.look_for_change();
@@ -381,11 +443,17 @@ impl Worker {
     fn failed(&mut self, what: &'static str, error: ClientError) {
         match error {
             ClientError::Remote { code, message } => {
-                if what == "status" {
-                    if self.status_refusal.as_deref() == Some(code.as_str()) {
+                let last = match what {
+                    "status" => Some(&mut self.status_refusal),
+                    "spectrum" => Some(&mut self.spectrum_refusal),
+                    "cost" => Some(&mut self.cost_refusal),
+                    _ => None,
+                };
+                if let Some(last) = last {
+                    if last.as_deref() == Some(code.as_str()) {
                         return;
                     }
-                    self.status_refusal = Some(code.clone());
+                    *last = Some(code.clone());
                 }
                 self.emit(Event::Refused {
                     what,

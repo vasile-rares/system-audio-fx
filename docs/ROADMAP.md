@@ -19,7 +19,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
 | M4 | Tray service and IPC | done on the desktop (D-45..D-62); laptop not retested |
 | M5 | Install service | done: steps 1-6 run on the desktop (D-66..D-73) |
-| M6 | Interface | in progress: step 1 (spike) done, step 2 (pipe) done in code (D-76), steps 1-5 done (D-76..D-80), step 6 (real test) next |
+| M6 | Interface | in progress: step 1 (spike) done, step 2 (pipe) done in code (D-76), steps 1-5 done (D-76..D-80), step 6 (real test) running on the desktop (D-81, D-82), step 7 (spectrum before/after, D-83) done, step 8 (A/B, D-84) done, step 9 (CPU and latency, D-85) done, step 10 (undo and redo, D-86) done |
 | M7 | Next effects | |
 | M8 | External plugins (CLAP, VST3) | |
 | M9 | AI features | |
@@ -113,7 +113,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   follows a device to its new endpoint, by itself, twice in one real update. The old scripts are deleted.
   Measured: the repaired slot only takes effect after an audio restart, so the service now restarts audio by itself (D-72, run on the desktop: repaired and audible again about 3 s later, the cooldown and the balloon seen). M5 is done; next: M6 (interface).
 - **M6 in progress:** decided with `/grilling` (D-74, D-75): GPUI `=0.3.0` with `gpui-component
-  =1.0.0`, steps listed under M6 below; step 1 (the spike) is built (`sfx-ui`: GPUI window, five draggable EQ points, light/dark/follow-Windows theme, frames per second shown; debug and `--release` builds clean, clippy and 2 tests pass) and the owner looked at it: it works well ("merge frumos"), so GPUI stays (D-74). **Step 2 is done in code** (D-76): `config_get`, `config_set` and `effect_types` in the tray, a revision that is a hash of the file, `sfx-engine::catalog`, `PipeClient` methods and `sfx-ctl config get|set` / `effect-types`; 644 tests pass; not run against the real tray on the desktop yet. **Step 3 is done** (D-77): the curve comes from `sfx-engine` (`Node::response_db`, `Band::response_db`, `ParametricEq::response_db`), and matches a real sine through the real graph within 0.05 dB; 649 tests pass. **Step 4 is done** (D-78, D-79): the library `sfx-ui` (`Chain`, `Catalog`, `Axes`, `Link`), the new `bypass` field of a node, the window now draws the engine's curve and drags through `Chain`; 676 tests pass. **Step 5 is done** (D-80): the real screens in `sfx-ui` (signal path with drag-to-reorder, bypass and remove, EQ plot with typed values, preamp and balance faders, meters, device and preset menus, notices, light and dark), the tray item "Open interface", and `examples/dev_tray.rs` to run the window without the real tray; checked by eye with screenshots against that stand-in, and the workspace tests, clippy and fmt pass. Next: step 6 (the owner builds a preset from scratch on the desktop; the running tray must be the new build).
+  =1.0.0`, steps listed under M6 below; step 1 (the spike) is built (`sfx-ui`: GPUI window, five draggable EQ points, light/dark/follow-Windows theme, frames per second shown; debug and `--release` builds clean, clippy and 2 tests pass) and the owner looked at it: it works well ("merge frumos"), so GPUI stays (D-74). **Step 2 is done in code** (D-76): `config_get`, `config_set` and `effect_types` in the tray, a revision that is a hash of the file, `sfx-engine::catalog`, `PipeClient` methods and `sfx-ctl config get|set` / `effect-types`; 644 tests pass; not run against the real tray on the desktop yet. **Step 3 is done** (D-77): the curve comes from `sfx-engine` (`Node::response_db`, `Band::response_db`, `ParametricEq::response_db`), and matches a real sine through the real graph within 0.05 dB; 649 tests pass. **Step 4 is done** (D-78, D-79): the library `sfx-ui` (`Chain`, `Catalog`, `Axes`, `Link`), the new `bypass` field of a node, the window now draws the engine's curve and drags through `Chain`; 676 tests pass. **Step 5 is done** (D-80): the real screens in `sfx-ui` (signal path with drag-to-reorder, bypass and remove, EQ plot with typed values, preamp and balance faders, meters, device and preset menus, notices, light and dark), the tray item "Open interface", and `examples/dev_tray.rs` to run the window without the real tray; checked by eye with screenshots against that stand-in, and the workspace tests, clippy and fmt pass. Step 6 then ran on the desktop (D-81, D-82: the engine format check and automatic node ids; the owner's verdict: it runs smoothly). **Step 7 is done** (D-83; the owner checked it on real audio). **Step 8 is done** (D-84; the owner checked it on real audio): A/B between two variants of the chain, with an estimated loudness difference. **Step 9 is done** (D-85; the owner checked the figures on real audio): CPU and latency per effect and in total, measured only while a window looks, and `MODE_FAULTED`; the spectrum before and after the whole chain is computed in the engine and shown in a panel under the editor (step 7). **Step 10 is done** (D-86; the owner tried it on the desktop and it works): undo and redo of the chain (Ctrl+Z, Ctrl+Y, two header buttons, a step per gesture, a history for each A/B variant); tests, clippy and fmt pass.
 - **Open questions:** the licence is decided later (the config format is decided, D-35; the UI
   framework, D-74).
 - **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
@@ -296,7 +296,7 @@ tested with a fake, `clap` subcommands, atomic file writes.
 ## M6 · Interface
 
 - Prototype the EQ curve in the candidates from §12 (GPUI, Tauri, Slint) and choose one.
-- New crate `sfx-ui`: chain editor, EQ curve, spectrum (FFT computed here), meters,
+- New crate `sfx-ui`: chain editor, EQ curve, spectrum (FFT in the engine, D-83), meters,
   per-effect CPU and latency, A/B comparison.
 - Talks only to the tray service.
 
@@ -315,9 +315,42 @@ Decided with `/grilling` (D-74, D-75). Steps, each building and passing the chec
    window size remembered.
 6. **Real test** on the desktop: build a preset from scratch without touching a file. **Started:** the new tray and window run on the desktop and connect (HyperX Cloud 2, "Processing", meters follow the real audio); idle cost while meters move: window about 8 % of one core, tray about 5 %. The owner's test (build a preset, judge the drag feel) is pending. First finding: `bypass` did nothing because the installed DLL was older than the config format; the engine now publishes `CONFIG_FORMAT` and the window warns (D-81); the DLL must be updated with `sfx-install-service update`. Done on the desktop: after the update `bypass` works.
 
-Later in M6, each grilled when reached: spectrum before/after (the engine fills the reserved words
-of the shared memory, FFT in the interface), A/B, CPU and latency per effect (needs `cpu_permille`
-and `MODE_FAULTED`, still unwritten), undo.
+7. **Spectrum before and after the whole chain** - **done** (D-83): `sfx-dsp::spectrum` (4096-point FFT
+   into 121 bands of 1/12 octave), a lock-free tap on the audio thread (`sfx-engine::spectrum`), the APO's
+   control thread computing every 50 ms only while the tray asks (`sfx-apo::spectrum`), the pipe method
+   `spectrum` and the panel under the editor (smoothing, tilt, fixed scale; hide/show). Checked with tests,
+   screenshots against the stand-in tray, and on the desktop with real audio (the owner: it works).
+
+8. **A/B between two variants of the chain** - **done** (D-84; the owner listened: it works, then asked for Cancel, added): `Config::estimated_gain_db` in
+   `sfx-engine`, `sfx-ui::compare` (the two variants and the loudness difference), the "A/B" button, the
+   strip with A | B, the estimate, "Done" and "Cancel", Ctrl+1 / Ctrl+2. Kept in the window only. Checked with tests,
+   screenshots, and on the desktop with real audio.
+
+9. **CPU and latency per effect, `MODE_FAULTED`** - **done** (D-85): `sfx-engine::cost` (timing tap),
+   node numbers on the compiled stages, `CostSide` in the APO, the pipe method `cost`, a line under the
+   header's status and a figure on each effect row; `Effect::on_fault` writes `MODE_FAULTED`. Checked with
+   tests, screenshots, and on the desktop with real audio (the owner: the figures work). `MODE_FAULTED`
+   itself was tested but not provoked on the desktop (needs the `fault-injection` build).
+
+10. **Undo and redo of the chain** - **done** (D-86): `sfx-ui::history` (whole copies of the
+    chain, 100 steps, merging of quick wheel turns), a step per gesture, the preset as one step, a
+    history for each A/B variant, Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z outside text fields, two buttons with
+    tooltips in the header. Checked with tests, screenshots, and on the desktop with the release build
+    (the owner: it all works).
+
+**Left over from M6 (optional, the owner may do them later; each grilled when reached).** M6 can be
+closed without them; none blocks M7.
+
+- **Tooltips on the other icon buttons** (bypass, remove, close notice, the row handles). Undo and redo
+  already have them (`Tooltip::new(..).build(window, cx)` from `gpui_component::tooltip`, in
+  `history_buttons` in `view/panels.rs`); `widgets::icon_button` has none yet, so the natural change is a
+  tooltip text argument there.
+- **Escape closes menus** (device, preset, add effect, band type, save as). Menus are closed today by
+  clicking outside (`view::close_menu`); needs a key binding and an action in the window's key context
+  (see `UndoEdit` for the pattern), and it must not fire while a text field has the keyboard.
+- **Remember the window size** (and maybe its position): written to a small file in the tray's
+  folder or the window's own, read before `open_window` in `main.rs` (today fixed at 1120x780, minimum
+  960x660). Open: where the file lives and what to do when the saved place is off-screen.
 
 **Rust:** a second kind of GUI framework (retained state with `Entity` and `Context`), pinning a
 pre-1.0 dependency, a background thread feeding the UI, a pure model behind a thin view.

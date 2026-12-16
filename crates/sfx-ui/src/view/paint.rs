@@ -3,6 +3,7 @@
 use gpui::{BorderStyle, Bounds, PathBuilder, Pixels, Rgba, Window, point, px, quad, size};
 use sfx_engine::Node;
 use sfx_ui::plot::{Axes, GRID_DB, GRID_HZ};
+use sfx_ui::spectrum::{self, GRID_DB as SPECTRUM_GRID_DB};
 
 use crate::theme::Tokens;
 use crate::widgets::faded;
@@ -118,4 +119,72 @@ pub fn paint_plot(bounds: Bounds<Pixels>, scene: &PlotScene, window: &mut Window
             BorderStyle::Solid,
         ));
     }
+}
+
+pub struct SpectrumScene {
+    /// The centre of each band, in Hz.
+    pub band_hz: Vec<f32>,
+    /// Before and after, 0..=1 on the panel; empty while there is nothing to show.
+    pub input: Vec<f32>,
+    pub output: Vec<f32>,
+    pub tokens: Tokens,
+}
+
+/// The spectrum panel: the same frequency axis as the EQ plot, a fixed level scale.
+pub fn paint_spectrum(bounds: Bounds<Pixels>, scene: &SpectrumScene, window: &mut Window) {
+    let tokens = scene.tokens;
+    let axes = Axes::new(f32::from(bounds.size.width), f32::from(bounds.size.height));
+    let origin = bounds.origin;
+    let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
+    let line = |window: &mut Window, from: (f32, f32), to: (f32, f32)| {
+        let mut builder = PathBuilder::stroke(px(1.0));
+        builder.move_to(at(from.0, from.1));
+        builder.line_to(at(to.0, to.1));
+        if let Ok(path) = builder.build() {
+            window.paint_path(path, tokens.grid);
+        }
+    };
+    for hz in GRID_HZ {
+        let x = axes.x_of(hz);
+        line(window, (x, 0.0), (x, axes.height));
+    }
+    for db in SPECTRUM_GRID_DB {
+        let y = (1.0 - spectrum::fraction(db)) * axes.height;
+        line(window, (0.0, y), (axes.width, y));
+    }
+
+    let trace = |window: &mut Window, levels: &[f32], colour: Rgba, fill_alpha: f32, width: f32| {
+        let points: Vec<(f32, f32)> = scene
+            .band_hz
+            .iter()
+            .zip(levels)
+            .map(|(hz, level)| (axes.x_of(*hz), (1.0 - level) * axes.height))
+            .collect();
+        let (Some(first), Some(last)) = (points.first(), points.last()) else {
+            return;
+        };
+        let mut fill = PathBuilder::fill();
+        fill.move_to(at(first.0, axes.height));
+        for (x, y) in &points {
+            fill.line_to(at(*x, *y));
+        }
+        fill.line_to(at(last.0, axes.height));
+        fill.close();
+        if let Ok(path) = fill.build() {
+            window.paint_path(path, faded(colour, fill_alpha));
+        }
+        let mut stroke = PathBuilder::stroke(px(width));
+        for (i, (x, y)) in points.iter().enumerate() {
+            if i == 0 {
+                stroke.move_to(at(*x, *y));
+            } else {
+                stroke.line_to(at(*x, *y));
+            }
+        }
+        if let Ok(path) = stroke.build() {
+            window.paint_path(path, colour);
+        }
+    };
+    trace(window, &scene.input, tokens.muted, 0.16, 1.5);
+    trace(window, &scene.output, tokens.accent, 0.14, 2.0);
 }

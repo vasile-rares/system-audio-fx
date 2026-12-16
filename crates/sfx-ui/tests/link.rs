@@ -12,7 +12,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use sfx_ipc::SharedFile;
-use sfx_ipc::layout::{MODE_ACTIVE, key_hash};
+use sfx_ipc::layout::{
+    COST_REQUEST_WORD, COST_VERSION_WORD, MODE_ACTIVE, SPECTRUM_REQUEST_WORD,
+    SPECTRUM_VERSION_WORD, key_hash,
+};
 use sfx_ipc::protocol::{REVISION_NONE, code};
 use sfx_tray::server::ServerHandle;
 use sfx_tray::service::{Locations, Service};
@@ -232,6 +235,68 @@ fn live_values_reach_the_engine_and_only_the_latest_of_a_burst_counts() {
 
     stop.store(true, Relaxed);
     beating.join().unwrap();
+    drop(link);
+    server.stop();
+}
+
+#[test]
+fn the_spectrum_is_asked_for_only_between_on_and_off() {
+    let setup = Setup::new("spectrum", Some(CONFIG));
+    let server = setup.start();
+    let path = setup.dir.join("run").join("default.bin");
+    let shared = SharedFile::open_or_create(&path).unwrap();
+    shared.block().spectrum[SPECTRUM_VERSION_WORD].store(1, SeqCst);
+    let requests = || shared.block().spectrum[SPECTRUM_REQUEST_WORD].load(SeqCst);
+
+    let link = Link::spawn(&setup.pipe, || {});
+    loaded(&link);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(requests(), 0, "nothing asks while the panel is off");
+
+    link.send(Command::Spectrum(true));
+    let result = wait_for(&link, |event| match event {
+        Event::Spectrum(result) => Some(result),
+        _ => None,
+    });
+    assert_eq!(result.version, 1);
+    assert!(requests() >= 1);
+
+    link.send(Command::Spectrum(false));
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = requests();
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(requests(), settled, "asking stopped");
+    drop(link);
+    server.stop();
+}
+
+#[test]
+fn the_cost_is_asked_for_only_between_on_and_off() {
+    let setup = Setup::new("cost", Some(CONFIG));
+    let server = setup.start();
+    let path = setup.dir.join("run").join("default.bin");
+    let shared = SharedFile::open_or_create(&path).unwrap();
+    shared.block().spectrum[COST_VERSION_WORD].store(1, SeqCst);
+    let requests = || shared.block().spectrum[COST_REQUEST_WORD].load(SeqCst);
+
+    let link = Link::spawn(&setup.pipe, || {});
+    loaded(&link);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(requests(), 0, "nothing asks before it is switched on");
+
+    link.send(Command::Cost(true));
+    let result = wait_for(&link, |event| match event {
+        Event::Cost(result) => Some(result),
+        _ => None,
+    });
+    assert_eq!(result.version, 1);
+    assert!(requests() >= 1);
+
+    link.send(Command::Cost(false));
+    std::thread::sleep(Duration::from_millis(300));
+    let settled = requests();
+    std::thread::sleep(Duration::from_millis(800));
+    assert_eq!(requests(), settled, "asking stopped");
     drop(link);
     server.stop();
 }

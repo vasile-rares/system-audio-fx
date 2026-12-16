@@ -7,12 +7,17 @@ use std::path::Path;
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+use std::time::Instant;
 
-use sfx_engine::{Levels, RunnerStats, StreamConfig};
+use sfx_engine::{CostWriter, Levels, RunnerStats, StreamConfig, TapWriter};
 use sfx_ipc::SharedFile;
-use sfx_ipc::layout::{LiveCursor, METER_CHANNELS, MODE_ACTIVE, MODE_BYPASS, MODE_STOPPED};
+use sfx_ipc::layout::{
+    LiveCursor, METER_CHANNELS, MODE_ACTIVE, MODE_BYPASS, MODE_FAULTED, MODE_STOPPED,
+};
 
+use crate::cost::CostSide;
 use crate::log;
+use crate::spectrum::SpectrumSide;
 
 /// An open shared file for one locked stream.
 #[derive(Debug)]
@@ -22,6 +27,14 @@ pub struct LiveLink {
     /// The tray's `generation` as last seen (D-47): a different value means "drop the live
     /// values".
     generation: u32,
+    /// Computes the bands while a window asks (D-83).
+    spectrum: SpectrumSide,
+    /// The audio thread's end of the spectrum; taken once, by the runner.
+    tap: Option<TapWriter>,
+    /// Reads the timings while a window asks (D-85).
+    cost: CostSide,
+    /// The audio thread's end of the timings; taken once, by the runner.
+    cost_tap: Option<CostWriter>,
 }
 
 /// The audio thread's way into the shared memory: atomic stores only, no allocation, no lock.
@@ -31,6 +44,11 @@ pub struct Publisher {
 }
 
 impl Publisher {
+    /// The effect panicked: say so (the tray shows "Faulted"). Atomic store only.
+    pub fn mark_faulted(&self) {
+        self.shared.block().status.mode.store(MODE_FAULTED, Release);
+    }
+
     /// Writes the levels of the last block and the counters, and says whether the chain is
     /// running or the audio passes unchanged. Cheap enough to call on every block.
     pub fn publish(&self, levels: &Levels, stats: &RunnerStats, tripped: bool) {
@@ -89,11 +107,27 @@ impl LiveLink {
         status.mode.store(MODE_ACTIVE, Release);
         log::info(&format!("shared memory open: {}", path.display()));
         let generation = shared.block().header.generation.load(Acquire);
+        let (spectrum, tap) = SpectrumSide::new(Arc::clone(&shared), stream.sample_rate);
+        let (cost, cost_tap) = CostSide::new(Arc::clone(&shared), stream.sample_rate);
         Some(Self {
             shared,
             cursor: LiveCursor::new(),
             generation,
+            spectrum,
+            tap: Some(tap),
+            cost,
+            cost_tap: Some(cost_tap),
         })
+    }
+
+    /// The writer the runner copies samples through for the spectrum.
+    pub fn take_spectrum_tap(&mut self) -> Option<TapWriter> {
+        self.tap.take()
+    }
+
+    /// The writer the runner times its blocks and effects through.
+    pub fn take_cost_tap(&mut self) -> Option<CostWriter> {
+        self.cost_tap.take()
     }
 
     /// The handle the audio thread publishes through.
@@ -118,6 +152,9 @@ impl LiveLink {
         if seen > 0 {
             block.status.live_seen.fetch_add(seen, Release);
         }
+        let now = Instant::now();
+        self.spectrum.tick(now);
+        self.cost.tick(now);
         let generation = block.header.generation.load(Acquire);
         let renewed = generation != self.generation;
         self.generation = generation;
@@ -185,6 +222,18 @@ mod tests {
         assert_eq!(
             status.config_format.load(Acquire),
             sfx_engine::CONFIG_FORMAT
+        );
+    }
+
+    #[test]
+    fn a_faulted_engine_says_so_in_the_shared_memory() {
+        let dir = TempDir::new("faulted");
+        let link = LiveLink::open(&dir.file(), STEREO_48K).unwrap();
+        link.publisher().mark_faulted();
+        let tray = tray(&dir);
+        assert_eq!(
+            tray.block().status.mode.load(Acquire),
+            sfx_ipc::layout::MODE_FAULTED
         );
     }
 

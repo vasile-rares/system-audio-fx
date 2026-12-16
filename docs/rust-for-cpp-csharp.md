@@ -784,6 +784,84 @@ channels of a surround frame.
 - **`Entity<T>`:** a shared, reference-counted handle to a view or a state kept by the framework
   (`Entity<InputState>` is a text box), read with `.read(cx)` and changed with `.update(cx, |s, cx| ..)`.
 
+## Rings, flags and a transform between threads (M6 step 7)
+
+- **A lock-free ring (`rtrb`):** `rtrb::RingBuffer::new(n)` gives a `Producer` and a `Consumer`, one for each
+  thread, like a C++ SPSC queue. `push` on a full ring returns an error instead of blocking or allocating, so
+  the audio thread just drops the sample (`let _ = producer.push(x)`); the control thread drains it.
+- **`Arc<AtomicBool>` as a switch:** an `AtomicBool` is a `std::atomic<bool>`; `Arc` shares one between the
+  two ends (`shared_ptr`). `load(Ordering::Relaxed)` is enough when nothing else depends on seeing it at that
+  exact moment, here "copy samples or not".
+- **Floats in atomics:** shared memory holds `AtomicU32`; an `f32` is stored with `to_bits()` and read with
+  `f32::from_bits()` (C++ `memcpy` or `bit_cast`), so a reader never sees half a number.
+- **A circular history:** a fixed `Vec<f32>` plus a write position; `copy_windows` copies "oldest first" in two
+  slices (`copy_from_slice`), so the FFT sees the last 4096 samples in order without shifting memory.
+- **An in-place FFT:** the transform works on two buffers (`re`, `im`) made once in `new` and overwritten on every
+  run (no allocation per run); the plan (window, twiddle factors, band edges) is computed in `new`, the way a C#
+  class builds its tables in the constructor.
+- **A clock you pass in again:** `tick(now: Instant)` and `Spectrum::update(.., now)` take the time as an
+  argument, so a test moves it forward by hand instead of sleeping.
+
+## Swapping values, actions and focus (M6 step 8)
+
+- **`std::mem::swap(&mut a, &mut b)`:** exchanges two values in place without copying or cloning, like
+  `std::swap` in C++ (C# has no direct equivalent: you would write a temporary). `Chain::swap_config` uses
+  it to trade the chain being edited for the other A/B variant, so nothing is cloned on a switch.
+- **`Option::take()`:** `self.compare.take()` gives the value out and leaves `None` behind, in one step. It
+  is how "end A/B and tell me if it was on" is one expression: `if self.compare.take().is_some() { .. }`.
+  `std::mem::take(&mut flag)` does the same for a `bool` (leaves `false`).
+- **Actions:** `gpui::actions!(sfx, [UseA, UseB])` declares empty types that name a command, and
+  `KeyBinding::new("ctrl-1", UseA, None)` ties a key to one (a WPF `RoutedCommand` with a `KeyGesture`).
+  A view reacts with `.on_action(cx.listener(|this, _: &UseA, _, cx| ..))`; the `_: &UseA` in the closure
+  parameter is a pattern that names the type and ignores the value.
+- **Focus decides who hears an action:** an action travels from the focused element up through its parents,
+  so a view that holds no focus never gets it. The root keeps a `FocusHandle` (`.track_focus(&handle)`,
+  `window.focus(&handle, cx)`), and a click anywhere focuses it again.
+- **`let mut closure`:** a closure that itself needs `&mut` access to something (here `cx`) is `FnMut`, and
+  calling it twice needs `let mut name = |..| ..`.
+
+## Timing with `Instant`, arrays of atomics, `unzip` (M6 step 9)
+
+- **`Instant::now()` and `elapsed()`:** a monotonic clock (C++ `steady_clock`, C# `Stopwatch`). On
+  Windows it reads the performance counter, the same one the APO uses; `elapsed().as_nanos()` is a
+  `u128`, so it goes through `u64::try_from(..).unwrap_or(u64::MAX)` instead of a silent cast.
+- **`bool::then`:** `timed.then(Instant::now)` is `Some(now)` when `timed` is true and `None` otherwise,
+  a one-line `timed ? Some(now) : None`.
+- **An array of atomics:** `[AtomicU32; 16]` cannot be written as `[AtomicU32::new(0); 16]` because
+  atomics are not `Copy`; `std::array::from_fn(|_| AtomicU32::new(0))` builds each one. Many threads then
+  share it through an `Arc` and call `fetch_add` / `swap` / `fetch_max` with no lock (C++ `std::atomic`
+  members of a shared struct).
+- **`swap(0)` to take a count:** reads the counter and zeroes it in one atomic step, so the control thread
+  gets "what happened since last time" and the audio thread never waits.
+- **`unzip`:** turns an iterator of pairs into two collections at once
+  (`let (stages, nodes): (Vec<_>, Vec<_>) = pairs.unzip();`), the opposite of `zip`; C# has no one-call
+  version (two `Select`s).
+- **A default method on a trait as a hook:** `fn on_fault(&mut self) {}` in `Effect` does nothing unless
+  an effect overrides it, like a C# default interface method or a virtual with an empty body; the
+  `Processor` calls it inside `catch_unwind` so that the hook itself cannot take the audio down.
+
+## Stacks of copies, `#[default]`, `mem::take` (M6 step 10)
+
+- **`VecDeque`:** a ring-buffer deque (C++ `std::deque`, C# has no exact twin: `LinkedList` or a
+  `List` with `RemoveAt(0)`). The history pushes at the back and drops the oldest from the front with
+  `pop_front()` when it is full; undo takes from the back with `pop_back()`.
+- **Undo by copies:** a step stores a whole clone of the `Config` (`.clone()` is a deep copy, as
+  `ICloneable` / a C++ copy constructor would be). Going back is then one `mem::swap`, no inverse code per
+  kind of edit. `Config` derives `PartialEq`, so "did the gesture change anything" is one `==`.
+- **`#[derive(Default)]` on an enum with `#[default]`:** the variant marked is what `Default::default()`
+  gives (`OnLoad::Reset`). C# `default(MyEnum)` is always the value 0; here you choose it.
+- **`std::mem::take(&mut self.field)`:** replaces the field with its `Default` and gives you the old
+  value in one step; it is how the window reads "what the next load means" and puts back "reset" so
+  that it counts only once (like `var x = field; field = default;`).
+- **`impl Into<String>` as a parameter:** `record(.., label: impl Into<String>, ..)` takes a `&str` or a
+  `String` and converts once inside; the caller writes `"moved a band"` or `format!(..)` with no
+  `.to_string()`. C# would have two overloads, or take `string` and let the literal be one.
+- **A tuple in an `Option`:** `Option<(Mark, &'static str)>` is "nothing yet, or a pair"; `take()` gives
+  the pair out and leaves `None`, which is how the end of a drag closes the step it opened.
+- **Key contexts (GPUI, not Rust):** a binding can carry a condition such as `SfxWindow && !Input`; the
+  window's root names its context and a focused text field adds `Input`, so the same keys mean "undo
+  the chain" outside a field and "undo the text" inside it.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

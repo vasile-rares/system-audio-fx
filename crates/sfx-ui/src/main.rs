@@ -45,12 +45,19 @@ fn main() {
     let theme = option("--theme").map(|name| name != "light");
     application().run(move |cx: &mut App| {
         gpui_component::init(cx);
+        cx.bind_keys([
+            gpui::KeyBinding::new("ctrl-1", view::UseA, None),
+            gpui::KeyBinding::new("ctrl-2", view::UseB, None),
+            gpui::KeyBinding::new("ctrl-z", view::UndoEdit, Some(view::NOT_TYPING)),
+            gpui::KeyBinding::new("ctrl-y", view::RedoEdit, Some(view::NOT_TYPING)),
+            gpui::KeyBinding::new("ctrl-shift-z", view::RedoEdit, Some(view::NOT_TYPING)),
+        ]);
         apply_theme(Tokens::new(true), cx);
-        let bounds = Bounds::centered(None, size(px(1120.0), px(720.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1120.0), px(780.0)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(880.0), px(560.0))),
+                window_min_size: Some(size(px(960.0), px(660.0))),
                 titlebar: Some(TitlebarOptions {
                     title: Some("System Audio FX".into()),
                     ..Default::default()

@@ -375,7 +375,7 @@ impl Effect for EngineEffect {
             Some(files) => (files.config_paths(), Some(files.live_path())),
             None => (vec![self.path.clone()], self.live_path.clone()),
         };
-        let live = live_path
+        let mut live = live_path
             .as_deref()
             .and_then(|path| LiveLink::open(path, config));
         self.publisher = live.as_ref().map(LiveLink::publisher);
@@ -385,7 +385,13 @@ impl Effect for EngineEffect {
         let initial = reloader
             .load_initial()
             .map(|file| adopt(&mut controller, file));
-        let (runner, sender) = Runner::new(config, MAX_BLOCK_FRAMES, initial);
+        let (mut runner, sender) = Runner::new(config, MAX_BLOCK_FRAMES, initial);
+        if let Some(tap) = live.as_mut().and_then(LiveLink::take_spectrum_tap) {
+            runner.set_spectrum_tap(tap);
+        }
+        if let Some(tap) = live.as_mut().and_then(LiveLink::take_cost_tap) {
+            runner.set_cost_tap(tap);
+        }
         let mut control = ControlLoop {
             reloader,
             controller,
@@ -422,6 +428,12 @@ impl Effect for EngineEffect {
 
     fn latency_samples(&self) -> usize {
         self.runner.as_ref().map_or(0, Runner::latency_samples)
+    }
+
+    fn on_fault(&mut self) {
+        if let Some(publisher) = &self.publisher {
+            publisher.mark_faulted();
+        }
     }
 
     fn process(&mut self, buf: &mut AudioBuffer<'_>) {

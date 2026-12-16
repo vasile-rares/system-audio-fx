@@ -1,4 +1,5 @@
 use std::fmt;
+use std::time::Instant;
 
 use crate::{AudioBuffer, Change, Effect, StreamConfig};
 
@@ -10,6 +11,8 @@ use crate::{AudioBuffer, Change, Effect, StreamConfig};
 pub struct Graph {
     effects: Vec<Box<dyn Effect>>,
     stream: StreamConfig,
+    /// The config node each effect comes from, when the graph was compiled from a config.
+    nodes: Vec<Option<usize>>,
 }
 
 impl fmt::Debug for Graph {
@@ -27,7 +30,30 @@ impl Graph {
         for effect in &mut effects {
             effect.prepare(stream);
         }
-        Self { effects, stream }
+        Self {
+            effects,
+            stream,
+            nodes: Vec::new(),
+        }
+    }
+
+    /// Says which config node each effect comes from (see `Compiled`).
+    #[must_use]
+    pub fn with_nodes(mut self, nodes: Vec<Option<usize>>) -> Self {
+        self.nodes = nodes;
+        self
+    }
+
+    /// The config node of effect `index`, `None` for one the compiler added or when unknown.
+    pub fn node_of(&self, index: usize) -> Option<usize> {
+        self.nodes.get(index).copied().flatten()
+    }
+
+    /// The latency of effect `index`, in frames.
+    pub fn effect_latency(&self, index: usize) -> usize {
+        self.effects
+            .get(index)
+            .map_or(0, |effect| effect.latency_samples())
     }
 
     /// The format the graph was prepared for.
@@ -64,6 +90,19 @@ impl Graph {
     pub fn apply(&mut self, change: &Change) {
         if let Some(effect) = self.effects.get_mut(change.node) {
             effect.apply_change(&change.change);
+        }
+    }
+
+    /// Like `process`, and tells `took(index, nanoseconds)` how long each effect took. Two
+    /// reads of the clock per effect; audio-thread safe when the effects are.
+    pub fn process_timed(&mut self, buf: &mut AudioBuffer<'_>, mut took: impl FnMut(usize, u64)) {
+        for (index, effect) in self.effects.iter_mut().enumerate() {
+            let started = Instant::now();
+            effect.process(buf);
+            took(
+                index,
+                u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            );
         }
     }
 

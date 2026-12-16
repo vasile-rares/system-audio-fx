@@ -5,6 +5,7 @@
 
 mod biquad;
 mod smoothing;
+pub mod spectrum;
 
 pub use biquad::{Biquad, Coefficients, FilterKind};
 pub use smoothing::SmoothedValue;

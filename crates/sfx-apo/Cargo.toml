@@ -16,6 +16,7 @@ crate-type = ["cdylib", "rlib"]
 fault-injection = []
 
 [dependencies]
+sfx-dsp = { path = "../sfx-dsp" }
 sfx-engine = { path = "../sfx-engine" }
 sfx-ipc = { path = "../sfx-ipc" }
 # The `#[implement]` macro expands to code that names this crate directly.

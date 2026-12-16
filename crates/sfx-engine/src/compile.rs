@@ -21,6 +21,10 @@ pub struct Compiled {
     pub summary: String,
 }
 
+const LOUDNESS_LOW_HZ: f32 = 50.0;
+const LOUDNESS_HIGH_HZ: f32 = 10_000.0;
+const LOUDNESS_POINTS: usize = 80;
+
 /// A node after its values were limited to their ranges.
 #[derive(Debug, Clone)]
 enum Stage {
@@ -65,6 +69,9 @@ impl Stage {
 #[derive(Debug, Clone)]
 pub(crate) struct Plan {
     stages: Vec<Stage>,
+    /// The node of the config each stage comes from (`None`: added by the compiler, like the
+    /// headroom). Merged preamps count for the first of them.
+    nodes: Vec<Option<usize>>,
     stream: StreamConfig,
     warnings: Vec<String>,
     headroom_db: f32,
@@ -81,7 +88,7 @@ impl Plan {
             .map(Stage::into_effect)
             .collect();
         Compiled {
-            graph: Graph::from_effects(effects, self.stream),
+            graph: Graph::from_effects(effects, self.stream).with_nodes(self.nodes.clone()),
             warnings: self.warnings.clone(),
             headroom_db: self.headroom_db,
             summary: self.summary.clone(),
@@ -151,8 +158,13 @@ impl Config {
     /// Everything `compile` does except preparing the effects.
     pub(crate) fn plan(&self, stream: StreamConfig) -> Plan {
         let mut warnings = Vec::new();
-        let stages = self.stages(stream, &mut warnings);
-        let mut stages: Vec<Stage> = stages.into_iter().filter(|s| !s.is_neutral()).collect();
+        let (stages, node_of) = self.stages(stream, &mut warnings);
+        let (mut stages, mut nodes): (Vec<Stage>, Vec<Option<usize>>) = stages
+            .into_iter()
+            .zip(node_of)
+            .filter(|(stage, _)| !stage.is_neutral())
+            .map(|(stage, node)| (stage, Some(node)))
+            .unzip();
 
         let headroom_db = match self.headroom {
             Headroom::Auto => headroom_db(&stages, stream),
@@ -160,9 +172,10 @@ impl Config {
         };
         if headroom_db != 0.0 {
             stages.insert(0, Stage::Preamp(headroom_db));
+            nodes.insert(0, None);
         }
 
-        let stages = merge_preamps(stages, &mut warnings);
+        let (stages, nodes) = merge_preamps(stages, nodes, &mut warnings);
         let summary = if stages.is_empty() {
             "empty chain (bypass)".to_string()
         } else {
@@ -175,6 +188,7 @@ impl Config {
 
         Plan {
             stages,
+            nodes,
             stream,
             warnings,
             headroom_db,
@@ -182,10 +196,41 @@ impl Config {
         }
     }
 
+    /// How much louder (positive) or quieter (negative) the chain makes typical music, in dB:
+    /// the preamps, the EQ curves and the automatic headroom added up, and averaged over the
+    /// frequencies with the same weight for every octave between 50 Hz and 10 kHz (the way
+    /// pink noise spreads its energy). For comparing two settings by loudness (D-84); an
+    /// estimate, not a measurement, and not for the audio thread.
+    pub fn estimated_gain_db(&self, sample_rate: u32) -> f32 {
+        let stream = StreamConfig::new(sample_rate, 2);
+        let plan = self.plan(stream);
+        let freqs: Vec<f32> = (0..LOUDNESS_POINTS)
+            .map(|i| {
+                let octaves = (LOUDNESS_HIGH_HZ / LOUDNESS_LOW_HZ).log2();
+                LOUDNESS_LOW_HZ * (octaves * i as f32 / (LOUDNESS_POINTS - 1) as f32).exp2()
+            })
+            .collect();
+        let mut total = vec![0.0_f32; freqs.len()];
+        for stage in &plan.stages {
+            match stage {
+                Stage::Preamp(gain_db) => total.iter_mut().for_each(|db| *db += gain_db),
+                Stage::Eq(eq) => {
+                    for (db, add) in total.iter_mut().zip(eq.response_db(&freqs, sample_rate)) {
+                        *db += add;
+                    }
+                }
+                Stage::Balance(_) => {}
+            }
+        }
+        let power: f32 = total.iter().map(|db| 10.0_f32.powf(db / 10.0)).sum();
+        10.0 * (power / total.len() as f32).log10()
+    }
+
     /// One stage per node, with every value limited to its range (and a warning for each
     /// value that had to be).
-    fn stages(&self, stream: StreamConfig, warnings: &mut Vec<String>) -> Vec<Stage> {
+    fn stages(&self, stream: StreamConfig, warnings: &mut Vec<String>) -> (Vec<Stage>, Vec<usize>) {
         let mut stages = Vec::with_capacity(self.chain.len());
+        let mut nodes = Vec::with_capacity(self.chain.len());
         for (index, node) in self.chain.iter().enumerate() {
             if node.bypassed() {
                 continue;
@@ -224,8 +269,9 @@ impl Config {
                     stages.push(Stage::Balance(accepted));
                 }
             }
+            nodes.push(index);
         }
-        stages
+        (stages, nodes)
     }
 }
 
@@ -251,12 +297,28 @@ fn headroom_db(stages: &[Stage], stream: StreamConfig) -> f32 {
 /// Replaces every run of neighbouring preamps by one preamp with the summed gain, and drops
 /// the result if it is neutral. Preamps commute with nothing that is not linear, so only
 /// directly adjacent ones are merged.
-fn merge_preamps(stages: Vec<Stage>, warnings: &mut Vec<String>) -> Vec<Stage> {
+fn merge_preamps(
+    stages: Vec<Stage>,
+    nodes: Vec<Option<usize>>,
+    warnings: &mut Vec<String>,
+) -> (Vec<Stage>, Vec<Option<usize>>) {
     let mut merged: Vec<Stage> = Vec::with_capacity(stages.len());
-    for stage in stages {
+    let mut merged_nodes: Vec<Option<usize>> = Vec::with_capacity(stages.len());
+    for (stage, node) in stages.into_iter().zip(nodes) {
         match (merged.last_mut(), stage) {
-            (Some(Stage::Preamp(total)), Stage::Preamp(gain_db)) => *total += gain_db,
-            (_, stage) => merged.push(stage),
+            (Some(Stage::Preamp(total)), Stage::Preamp(gain_db)) => {
+                *total += gain_db;
+                // The headroom has no node: a preamp merged into it is the one that counts.
+                if let Some(first) = merged_nodes.last_mut()
+                    && first.is_none()
+                {
+                    *first = node;
+                }
+            }
+            (_, stage) => {
+                merged.push(stage);
+                merged_nodes.push(node);
+            }
         }
     }
 
@@ -272,8 +334,12 @@ fn merge_preamps(stages: Vec<Stage>, warnings: &mut Vec<String>) -> Vec<Stage> {
             *gain_db = accepted;
         }
     }
-    merged.retain(|stage| !stage.is_neutral());
-    merged
+    let (merged, merged_nodes) = merged
+        .into_iter()
+        .zip(merged_nodes)
+        .filter(|(stage, _)| !stage.is_neutral())
+        .unzip();
+    (merged, merged_nodes)
 }
 
 /// Compares the bands as written with the ones the EQ accepted (`params` lists the accepted
@@ -639,5 +705,90 @@ mod tests {
         let direct = compile(&text);
         assert_eq!(compiled.summary, direct.summary);
         assert_eq!(compiled.graph.len(), direct.graph.len());
+    }
+
+    #[test]
+    fn the_estimated_gain_of_an_empty_chain_is_zero_and_a_preamp_is_its_gain() {
+        let empty = Config::parse(r#"{ "version": 1, "chain": [] }"#).unwrap();
+        assert!(empty.estimated_gain_db(48_000).abs() < 1e-4);
+        let preamp =
+            Config::parse(r#"{ "version": 1, "chain": [ { "type": "preamp", "gain_db": -6 } ] }"#)
+                .unwrap();
+        assert!((preamp.estimated_gain_db(48_000) + 6.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_bypassed_node_does_not_count_in_the_estimated_gain() {
+        let config = Config::parse(
+            r#"{ "version": 1, "chain": [
+                { "type": "preamp", "gain_db": 9, "bypass": true } ] }"#,
+        )
+        .unwrap();
+        assert!(config.estimated_gain_db(48_000).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_estimated_gain_includes_the_automatic_headroom_that_a_boost_costs() {
+        let text = |headroom: &str| {
+            format!(r#"{{ "version": 1, "headroom": "{headroom}", "chain": [ {BOOST_12} ] }}"#)
+        };
+        let off = Config::parse(&text("off"))
+            .unwrap()
+            .estimated_gain_db(48_000);
+        let auto_config = Config::parse(&text("auto")).unwrap();
+        let auto = auto_config.estimated_gain_db(48_000);
+        let headroom = auto_config.compile(STEREO_48K).headroom_db;
+        // A 12 dB bump at 1 kHz, Q 1, is heard as a boost, but less than its peak.
+        assert!(off > 1.0 && off < 12.0, "{off}");
+        assert!(
+            (auto - (off + headroom)).abs() < 0.01,
+            "{auto} {off} {headroom}"
+        );
+        assert!(auto < 0.0, "{auto}");
+    }
+
+    #[test]
+    fn a_boost_in_the_bass_below_the_band_counts_less_than_one_in_the_middle() {
+        let eq = |freq: u32| {
+            Config::parse(&format!(
+                r#"{{ "version": 1, "headroom": "off", "chain": [ {{ "type": "eq", "bands": [
+                    {{ "type": "peaking", "freq": {freq}, "gain_db": 6, "q": 1 }} ] }} ] }}"#
+            ))
+            .unwrap()
+            .estimated_gain_db(48_000)
+        };
+        assert!(eq(1000) > eq(25));
+    }
+
+    fn nodes_of(text: &str) -> Vec<Option<usize>> {
+        let compiled = compile(text);
+        (0..compiled.graph.len())
+            .map(|stage| compiled.graph.node_of(stage))
+            .collect()
+    }
+
+    #[test]
+    fn every_stage_knows_the_node_it_comes_from_and_the_headroom_joins_the_next_preamp() {
+        let text = format!(
+            r#"{{ "version": 1, "chain": [
+                {{ "type": "preamp", "gain_db": -3 }},
+                {BOOST_12},
+                {{ "type": "balance", "balance": 0.5 }} ] }}"#
+        );
+        // The headroom (merged into the preamp that follows it), eq, balance.
+        assert_eq!(nodes_of(&text), [Some(0), Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn dropped_nodes_leave_no_stage_and_merged_preamps_count_for_the_first() {
+        let text = r#"{ "version": 1, "headroom": "off", "chain": [
+                { "type": "preamp", "gain_db": -3 },
+                { "type": "preamp", "gain_db": -2 },
+                { "type": "balance", "balance": 0 },
+                { "type": "preamp", "gain_db": 9, "bypass": true },
+                { "type": "balance", "balance": 0.5 } ] }"#;
+        // The two preamps merge into node 0; the centred balance and the bypassed preamp
+        // are gone.
+        assert_eq!(nodes_of(text), [Some(0), Some(4)]);
     }
 }

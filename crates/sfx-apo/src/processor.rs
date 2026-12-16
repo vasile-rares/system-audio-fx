@@ -104,7 +104,7 @@ impl Processor {
                 self.config = Some(config);
                 self.unsupported = false;
             }
-            Err(_) => self.faulted.store(true, Ordering::Relaxed),
+            Err(_) => self.fault(),
         }
         self.mode()
     }
@@ -136,7 +136,7 @@ impl Processor {
             }
         }));
         if outcome.is_err() {
-            self.faulted.store(true, Ordering::Relaxed);
+            self.fault();
         }
     }
 
@@ -145,9 +145,16 @@ impl Processor {
     pub fn release(&mut self) {
         let effect = &mut self.effect;
         if catch_unwind(AssertUnwindSafe(|| effect.release())).is_err() {
-            self.faulted.store(true, Ordering::Relaxed);
+            self.fault();
         }
         self.config = None;
+    }
+
+    /// The effect panicked: pass blocks through from now on, and let the effect say so.
+    fn fault(&mut self) {
+        self.faulted.store(true, Ordering::Relaxed);
+        let effect = &mut self.effect;
+        let _ = catch_unwind(AssertUnwindSafe(|| effect.on_fault()));
     }
 
     /// For the COM layer: something outside the effect went wrong (a panic in the glue).
@@ -305,6 +312,38 @@ mod tests {
         let mut next = [0.25_f32, -0.25];
         p.process(&mut next);
         assert_eq!(next, [0.25, -0.25]);
+    }
+
+    /// Panics in `process` and counts the times it was told about the fault.
+    struct Telltale(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Effect for Telltale {
+        fn prepare(&mut self, _config: StreamConfig) {}
+
+        fn params(&self) -> Vec<ParamInfo> {
+            Vec::new()
+        }
+
+        fn set_param(&mut self, _index: usize, _value: f32) {}
+
+        fn on_fault(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn process(&mut self, _buf: &mut AudioBuffer<'_>) {
+            panic!("boom in process");
+        }
+    }
+
+    #[test]
+    fn the_effect_is_told_once_that_it_faulted() {
+        let told = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut p = Processor::new(Box::new(Telltale(told.clone())));
+        p.configure(STEREO_48K);
+        p.process(&mut [0.5_f32, -0.5]);
+        p.process(&mut [0.5_f32, -0.5]);
+        assert_eq!(p.mode(), Mode::Faulted);
+        assert_eq!(told.load(Ordering::Relaxed), 1);
     }
 
     #[test]

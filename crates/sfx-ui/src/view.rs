@@ -7,20 +7,31 @@ mod panels;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Bounds, Context, Entity, Focusable, Pixels, Render, Window, WindowAppearance, div, point,
-    prelude::*, px, size,
+    Bounds, Context, Entity, FocusHandle, Focusable, Pixels, Render, Window, WindowAppearance, div,
+    point, prelude::*, px, size,
 };
 use gpui_component::input::{InputEvent, InputState};
 use sfx_engine::Node;
 use sfx_ipc::protocol::{DeviceEntry, EndpointStatus, EngineState, PresetEntry, code};
 use sfx_ui::catalog::Catalog;
 use sfx_ui::chain::{Chain, ChainError, Edit, Field, get};
+use sfx_ui::compare::{Compare, Slot};
+use sfx_ui::cost::Cost;
 use sfx_ui::fmt;
+use sfx_ui::history::{History, Mark};
 use sfx_ui::link::{Command, Event, Link, Snapshot};
 use sfx_ui::meter::Meter;
 use sfx_ui::plot::Axes;
+use sfx_ui::spectrum::Spectrum;
 
 use crate::theme::Tokens;
+
+gpui::actions!(sfx, [UseA, UseB, UndoEdit, RedoEdit]);
+
+/// The window's key context, and where undo and redo of the chain apply: not while a text field
+/// has the keyboard, where the same keys undo the text.
+pub const WINDOW_CONTEXT: &str = "SfxWindow";
+pub const NOT_TYPING: &str = "SfxWindow && !Input";
 
 const PUMP_EVERY: Duration = Duration::from_millis(16);
 const NOTICE_FOR: Duration = Duration::from_secs(6);
@@ -49,6 +60,18 @@ pub enum Menu {
 enum Drag {
     Band(usize),
     Fader,
+}
+
+/// What the next `Loaded` means for the undo history (D-86).
+#[derive(Debug, Clone, Default)]
+enum OnLoad {
+    /// Another device, a new read, a change from outside: the history no longer fits.
+    #[default]
+    Reset,
+    /// The answer to saving a preset: the chain is the same.
+    Keep,
+    /// The answer to applying a preset: one more step, from this.
+    Step(Mark, String),
 }
 
 #[derive(Debug, Clone)]
@@ -115,6 +138,12 @@ impl Render for DraggedNode {
     }
 }
 
+impl Focusable for SfxView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
 pub fn is_dark(window: &Window) -> bool {
     matches!(
         window.appearance(),
@@ -123,6 +152,8 @@ pub fn is_dark(window: &Window) -> bool {
 }
 
 pub struct SfxView {
+    /// The window's own focus, so that the key shortcuts work wherever the mouse last clicked.
+    focus: FocusHandle,
     link: Link,
     conn: Conn,
     chain: Chain,
@@ -133,9 +164,25 @@ pub struct SfxView {
     status: Option<EndpointStatus>,
     meter_in: Meter,
     meter_out: Meter,
+    /// The panel under the editor is open (it is by default); only then is the spectrum asked for.
+    spectrum_on: bool,
+    spectrum: Spectrum,
+    /// An answer of the engine arrived, so "no spectrum" means an engine without one.
+    spectrum_seen: bool,
+    /// What the chain costs, as last measured by the engine (D-85).
+    cost: Cost,
+    /// A/B is on: the other variant of the chain is kept here (D-84).
+    compare: Option<Compare>,
+    /// The next `Loaded` is the answer to a preset command, not a change under our feet.
+    keep_compare_on_load: bool,
+    /// Undo and redo of the heard variant of the chain (D-86).
+    history: History,
+    on_load: OnLoad,
     selected: usize,
     band: usize,
     drag: Option<Drag>,
+    /// How things were when the drag began, and what it will be called when it ends.
+    drag_mark: Option<(Mark, &'static str)>,
     plot_bounds: Bounds<Pixels>,
     fader_bounds: Bounds<Pixels>,
     pushing: bool,
@@ -197,6 +244,8 @@ impl SfxView {
         crate::apply_theme(Tokens::new(theme.unwrap_or(true)), cx);
 
         let link = Link::spawn(pipe, || {});
+        link.send(Command::Spectrum(true));
+        link.send(Command::Cost(true));
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(PUMP_EVERY).await;
@@ -210,7 +259,10 @@ impl SfxView {
         })
         .detach();
 
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         Self {
+            focus,
             link,
             conn: Conn::Connecting,
             chain: Chain::empty(),
@@ -221,9 +273,18 @@ impl SfxView {
             status: None,
             meter_in: Meter::default(),
             meter_out: Meter::default(),
+            spectrum_on: true,
+            spectrum: Spectrum::default(),
+            spectrum_seen: false,
+            cost: Cost::default(),
+            compare: None,
+            keep_compare_on_load: false,
+            history: History::default(),
+            on_load: OnLoad::Reset,
             selected: 0,
             band: 0,
             drag: None,
+            drag_mark: None,
             plot_bounds: Bounds {
                 origin: point(px(0.0), px(0.0)),
                 size: size(px(760.0), px(320.0)),
@@ -323,6 +384,7 @@ impl SfxView {
             changed = true;
         }
         let now = Instant::now();
+        changed |= self.spectrum_on && !self.spectrum.waiting(now);
         changed |= self
             .meter_in
             .levels(now)
@@ -342,14 +404,27 @@ impl SfxView {
                 self.status = None;
                 self.meter_in.clear();
                 self.meter_out.clear();
+                self.clear_spectrum();
+                self.cost.clear();
+            }
+            Event::Cost(result) => self.cost.update(&result, Instant::now()),
+            Event::Spectrum(result) => {
+                self.spectrum_seen = true;
+                self.spectrum.update(&result, Instant::now());
             }
             Event::Loaded(snapshot) => self.loaded(*snapshot),
             Event::Status(result) => self.status_arrived(result.endpoints),
             Event::Changed(got) => match Chain::from_result(&got) {
                 Ok(chain) => {
+                    let compared = self.compare.take().is_some();
                     self.chain = chain;
+                    self.forget_history();
                     self.keep_selection();
-                    self.say("Something else changed the sound. This is the new one.");
+                    self.say(if compared {
+                        "Something else changed the sound, so A/B ended. This is the new one."
+                    } else {
+                        "Something else changed the sound. This is the new one."
+                    });
                 }
                 Err(error) => self.say(format!("Could not read the new settings: {error}")),
             },
@@ -383,6 +458,11 @@ impl SfxView {
         self.presets = snapshot.presets.presets;
         self.pushing = false;
         self.push_again = false;
+        if self.compare.is_some() && !std::mem::take(&mut self.keep_compare_on_load) {
+            self.compare = None;
+            self.say("A/B ended: the settings were read again.");
+        }
+        self.keep_compare_on_load = false;
         self.chain = match snapshot.config {
             Some(got) => match Chain::from_result(&got) {
                 Ok(chain) => chain,
@@ -393,6 +473,11 @@ impl SfxView {
             },
             None => Chain::empty(),
         };
+        match std::mem::take(&mut self.on_load) {
+            OnLoad::Reset => self.forget_history(),
+            OnLoad::Keep => {}
+            OnLoad::Step(before, label) => self.record(before, label, false),
+        }
         self.keep_selection();
     }
 
@@ -421,10 +506,28 @@ impl SfxView {
         }
     }
 
+    fn clear_spectrum(&mut self) {
+        self.spectrum.clear();
+        self.spectrum_seen = false;
+    }
+
+    pub(crate) fn toggle_spectrum(&mut self) {
+        self.spectrum_on = !self.spectrum_on;
+        self.link.send(Command::Spectrum(self.spectrum_on));
+        self.clear_spectrum();
+    }
+
     fn refused(&mut self, what: &str, refusal: &str, message: String) {
+        // The figures are asked for all the time: their refusals say nothing about a preset.
+        if !matches!(what, "spectrum" | "cost") {
+            self.keep_compare_on_load = false;
+            self.on_load = OnLoad::Reset;
+        }
         match (what, refusal) {
             // No audio is running, so there is nobody to glide: write the file instead.
             ("set", _) => self.push(),
+            // No engine yet: the panel says it waits for audio, the header shows no figures.
+            ("spectrum" | "cost", _) => {}
             ("config_set", code::CONFIG_CHANGED) => {
                 self.pushing = false;
                 self.push_again = false;
@@ -513,6 +616,70 @@ impl SfxView {
         self.push();
     }
 
+    // --- undo and redo ---
+
+    /// The chain and the selection as they are now, taken before a gesture changes them.
+    fn mark(&self) -> Mark {
+        Mark {
+            config: self.chain.config().clone(),
+            selected: self.selected,
+            band: self.band,
+        }
+    }
+
+    /// A gesture ended: it becomes a step when it changed the chain. `merge`: quick repeats of
+    /// the same kind are one step.
+    fn record(&mut self, before: Mark, label: impl Into<String>, merge: bool) {
+        self.history
+            .record(before, label, self.chain.config(), Instant::now(), merge);
+    }
+
+    fn forget_history(&mut self) {
+        self.history.clear();
+        self.drag_mark = None;
+    }
+
+    pub(crate) fn undo_label(&self) -> Option<&str> {
+        self.history.undo_label()
+    }
+
+    pub(crate) fn redo_label(&self) -> Option<&str> {
+        self.history.redo_label()
+    }
+
+    pub(crate) fn undo(&mut self) {
+        self.travel(false);
+    }
+
+    pub(crate) fn redo(&mut self) {
+        self.travel(true);
+    }
+
+    /// One step back (or forward again): the chain as it was goes to the engine whole.
+    fn travel(&mut self, forward: bool) {
+        if self.dragging() || self.conn != Conn::Online {
+            return;
+        }
+        let now = self.mark();
+        let step = if forward {
+            self.history.redo(now)
+        } else {
+            self.history.undo(now)
+        };
+        let Some(step) = step else { return };
+        let mut config = step.mark.config;
+        self.chain.swap_config(&mut config);
+        self.selected = step.mark.selected;
+        self.band = step.mark.band;
+        self.menu = None;
+        self.say(format!(
+            "{}: {}",
+            if forward { "Redid" } else { "Undid" },
+            step.label
+        ));
+        self.switched();
+    }
+
     // --- the signal path ---
 
     pub(crate) fn select(&mut self, index: usize) {
@@ -528,24 +695,28 @@ impl SfxView {
             return;
         };
         let end = self.chain.nodes().len();
+        let before = self.mark();
         match self.chain.add_effect(&kind, end) {
             Ok(at) => {
                 self.selected = at;
                 self.band = 0;
                 self.menu = None;
                 self.structure_changed();
+                self.record(before, "added an effect", false);
             }
             Err(error) => self.failed(error),
         }
     }
 
     pub(crate) fn remove_node(&mut self, index: usize) {
+        let before = self.mark();
         match self.chain.remove_node(index) {
             Ok(()) => {
                 if index < self.selected {
                     self.selected -= 1;
                 }
                 self.structure_changed();
+                self.record(before, "removed an effect", false);
             }
             Err(error) => self.failed(error),
         }
@@ -553,8 +724,17 @@ impl SfxView {
 
     pub(crate) fn toggle_bypass(&mut self, index: usize) {
         let bypassed = self.chain.nodes().get(index).is_some_and(Node::bypassed);
+        let before = self.mark();
         match self.chain.set_bypass(index, !bypassed) {
-            Ok(()) => self.structure_changed(),
+            Ok(()) => {
+                self.structure_changed();
+                let label = if bypassed {
+                    "switched an effect back on"
+                } else {
+                    "bypassed an effect"
+                };
+                self.record(before, label, false);
+            }
             Err(error) => self.failed(error),
         }
     }
@@ -564,12 +744,14 @@ impl SfxView {
             return;
         }
         let was_selected = self.selected == from;
+        let before = self.mark();
         match self.chain.move_node(from, to) {
             Ok(at) => {
                 if was_selected {
                     self.selected = at;
                 }
                 self.structure_changed();
+                self.record(before, "moved an effect", false);
             }
             Err(error) => self.failed(error),
         }
@@ -578,10 +760,12 @@ impl SfxView {
     // --- bands ---
 
     pub(crate) fn add_band(&mut self) {
+        let before = self.mark();
         match self.chain.add_band(self.selected, "peaking", &self.catalog) {
             Ok(at) => {
                 self.band = at;
                 self.structure_changed();
+                self.record(before, "added a band", false);
             }
             Err(error) => self.failed(error),
         }
@@ -598,19 +782,27 @@ impl SfxView {
     }
 
     pub(crate) fn remove_band(&mut self) {
+        let before = self.mark();
         match self.chain.remove_band(self.selected, self.band) {
-            Ok(()) => self.structure_changed(),
+            Ok(()) => {
+                self.structure_changed();
+                self.record(before, "removed a band", false);
+            }
             Err(error) => self.failed(error),
         }
     }
 
     pub(crate) fn change_band_kind(&mut self, kind: &str) {
         self.menu = None;
+        let before = self.mark();
         match self
             .chain
             .change_band_kind(self.selected, self.band, kind, &self.catalog)
         {
-            Ok(()) => self.structure_changed(),
+            Ok(()) => {
+                self.structure_changed();
+                self.record(before, "changed a band's type", false);
+            }
             Err(error) => self.failed(error),
         }
     }
@@ -630,17 +822,22 @@ impl SfxView {
         let hit = self
             .selected_node()
             .and_then(|node| self.axes().nearest_band(node, x, y, HIT_RADIUS));
+        self.drag_ended();
         match hit {
             Some(band) => {
                 self.band = band;
                 self.drag = Some(Drag::Band(band));
+                self.drag_mark = Some((self.mark(), "moved a band"));
                 self.fields_stale = true;
                 self.fields_replace = true;
             }
             None if clicks >= 2 => {
                 let axes = self.axes();
+                let before = self.mark();
                 self.add_band_at(axes.hz_at(x), axes.db_at(y));
                 self.drag = Some(Drag::Band(self.band));
+                // The drag that follows still belongs to the same gesture.
+                self.drag_mark = Some((before, "added a band"));
             }
             None => {}
         }
@@ -652,7 +849,9 @@ impl SfxView {
             self.reset_value();
             return;
         }
+        self.drag_ended();
         self.drag = Some(Drag::Fader);
+        self.drag_mark = Some((self.mark(), "changed a value"));
         self.drag_to(position);
     }
 
@@ -690,6 +889,9 @@ impl SfxView {
     }
 
     pub(crate) fn drag_ended(&mut self) -> bool {
+        if let Some((before, label)) = self.drag_mark.take() {
+            self.record(before, label, false);
+        }
         self.drag.take().is_some()
     }
 
@@ -712,11 +914,19 @@ impl SfxView {
         });
         let Some(band) = band else { return };
         self.band = band;
+        let before = self.mark();
         match self
             .chain
             .scale_q(self.selected, band, (lines * 0.004).exp(), &self.catalog)
         {
-            Ok(edit) => self.apply([edit]),
+            Ok(edit) => {
+                self.apply([edit]);
+                // Dragging a band at the same time: the drag's own step takes this too. Else the
+                // wheel turns many times for one move, and those are one step.
+                if self.drag_mark.is_none() {
+                    self.record(before, "changed a Q", true);
+                }
+            }
             // A shelf or a filter without a Q: the wheel has nothing to do there.
             Err(ChainError::NoSuchValue) => {}
             Err(error) => self.failed(error),
@@ -789,7 +999,9 @@ impl SfxView {
     }
 
     pub(crate) fn reset_value(&mut self) {
+        let before = self.mark();
         self.set_value(self.value_default());
+        self.record(before, "reset a value", false);
     }
 
     // --- typed values ---
@@ -864,6 +1076,13 @@ impl SfxView {
             ));
             return;
         };
+        let before = self.mark();
+        let label = match kind {
+            FieldKind::Freq => "changed a frequency",
+            FieldKind::Gain => "changed a gain",
+            FieldKind::Q => "changed a Q",
+            _ => "changed a value",
+        };
         let result = match kind {
             FieldKind::Value => self
                 .chain
@@ -888,7 +1107,10 @@ impl SfxView {
             }
         };
         match result {
-            Ok(edit) => self.apply([edit]),
+            Ok(edit) => {
+                self.apply([edit]);
+                self.record(before, label, false);
+            }
             Err(error) => self.failed(error),
         }
         let _ = window;
@@ -910,12 +1132,19 @@ impl SfxView {
 
     pub(crate) fn choose_device(&mut self, id: Option<String>) {
         self.menu = None;
+        if self.compare.take().is_some() {
+            self.say("A/B ended: another device has its own settings.");
+        }
+        self.forget_history();
         self.link.send(Command::SelectDevice(id));
     }
 
     pub(crate) fn apply_preset(&mut self, name: String) {
         self.menu = None;
         self.say(format!("Applied the preset {name}"));
+        self.keep_compare_on_load = self.compare.is_some();
+        // The tray applies it and the chain comes back whole: that is when the step is known.
+        self.on_load = OnLoad::Step(self.mark(), format!("applied the preset {name}"));
         self.link.send(Command::ApplyPreset(name));
     }
 
@@ -926,7 +1155,58 @@ impl SfxView {
         }
         self.menu = None;
         self.pending_preset = Some(name.clone());
+        self.keep_compare_on_load = self.compare.is_some();
+        self.on_load = OnLoad::Keep;
         self.link.send(Command::SavePreset { name, force });
+    }
+
+    // --- A/B ---
+
+    pub(crate) fn comparing(&self) -> Option<&Compare> {
+        self.compare.as_ref()
+    }
+
+    pub(crate) fn start_compare(&mut self) {
+        self.menu = None;
+        self.compare = Some(Compare::start(&self.chain));
+    }
+
+    /// Ends A/B and keeps the variant that is heard.
+    pub(crate) fn end_compare(&mut self) {
+        self.compare = None;
+    }
+
+    /// Ends A/B and goes back to A, the chain as it was when A/B started (plus what was edited
+    /// in A since).
+    pub(crate) fn cancel_compare(&mut self) {
+        self.select_slot(Slot::A);
+        self.compare = None;
+    }
+
+    pub(crate) fn select_slot(&mut self, slot: Slot) {
+        let Some(compare) = self.compare.as_mut() else {
+            return;
+        };
+        if compare.select(slot, &mut self.chain) {
+            // Each variant has its own history (D-86).
+            std::mem::swap(&mut self.history, &mut compare.history);
+            self.switched();
+        }
+    }
+
+    /// The heard variant changed: it goes to the engine whole, and the screens follow it.
+    fn switched(&mut self) {
+        self.push();
+        self.keep_selection();
+        self.fields_replace = true;
+        self.fields_stale = true;
+    }
+
+    /// B minus A in dB, as estimated for the stream.
+    pub(crate) fn b_minus_a_db(&self) -> Option<f32> {
+        self.compare
+            .as_ref()
+            .map(|compare| compare.b_minus_a_db(&self.chain, self.sample_rate()))
     }
 
     pub(crate) fn run_notice_action(&mut self, action: NoticeAction) {
