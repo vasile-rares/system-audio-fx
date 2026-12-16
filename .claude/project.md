@@ -127,16 +127,16 @@ A large runtime (e.g. ONNX Runtime) inside `audiodg.exe` is too risky.
 ## Technology (§11)
 
 Rust with Windows COM audio APIs; own SIMD DSP; CLAP/VST3 hosting; shared memory + command
-channel for IPC; UI in GPUI, Tauri or Slint; small local AI models; Windows installer with
+channel for IPC; UI in GPUI (D-74); small local AI models; Windows installer with
 admin rights and signed binaries. Code split into small modules: DSP, engine, effects,
 Windows integration, services, plugin hosting, interface.
 
 ## Settled vs open (§12)
 
-Settled: APO rather than virtual driver; engine and services in Rust; live system-wide
+Settled: UI in GPUI (D-74, spike first, Slint as plan B); APO rather than virtual driver; engine and services in Rust; live system-wide
 effects only; small rather than zero latency; free and open source; Windows 11 first.
 
-Open, decided when reached: UI framework (prototype the EQ curve); licence (GPL-3.0, MIT…,
+Open, decided when reached: licence (GPL-3.0, MIT…,
 before first public release); external plugins in-engine with watchdog vs separate process;
 own WASM plugin SDK; config format and Equalizer APO import; RNNoise vs DeepFilterNet;
 zero-latency effect variants; ARM64 and Windows 10 support.

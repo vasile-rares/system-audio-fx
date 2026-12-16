@@ -14,9 +14,10 @@ use serde_json::Value;
 use thiserror::Error;
 
 use crate::protocol::{
-    ClearResult, DeviceResetResult, DevicesResult, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION,
-    ParamsResult, PresetApplied, PresetParams, PresetsResult, Request, Response, SaveParams,
-    SaveResult, SetParams, SetResult, StatusResult, method,
+    ClearResult, ConfigGetResult, ConfigSetParams, ConfigSetResult, DeviceResetResult,
+    DevicesResult, EffectTypesResult, Hello, MAX_LINE_BYTES, PROTOCOL_VERSION, ParamsResult,
+    PresetApplied, PresetParams, PresetsResult, Request, Response, SaveParams, SaveResult,
+    SetParams, SetResult, StatusResult, method,
 };
 
 /// Windows says this when every instance of the pipe is serving someone; the server makes a new
@@ -169,6 +170,32 @@ impl PipeClient {
     /// Deletes the endpoint's own config file, so it follows `config.json` again.
     pub fn device_reset(&mut self) -> Result<DeviceResetResult, ClientError> {
         self.call(method::DEVICE_RESET, &Value::Null)
+    }
+
+    /// The chain the engine plays and the revision to send back to `config_set` (D-75).
+    pub fn config_get(&mut self) -> Result<ConfigGetResult, ClientError> {
+        self.call(method::CONFIG_GET, &Value::Null)
+    }
+
+    /// Replaces the whole chain, if the file is still at `revision`; otherwise the tray answers
+    /// `config_changed`.
+    pub fn config_set(
+        &mut self,
+        revision: &str,
+        config: &Value,
+    ) -> Result<ConfigSetResult, ClientError> {
+        self.call(
+            method::CONFIG_SET,
+            &ConfigSetParams {
+                revision: revision.to_string(),
+                config: config.clone(),
+            },
+        )
+    }
+
+    /// The effects the engine can build, as a list of `sfx_engine::EffectType`.
+    pub fn effect_types(&mut self) -> Result<EffectTypesResult, ClientError> {
+        self.call(method::EFFECT_TYPES, &Value::Null)
     }
 
     /// Without a name the config file is written; with one, a new preset.

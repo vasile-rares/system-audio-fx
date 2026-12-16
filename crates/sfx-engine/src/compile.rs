@@ -187,6 +187,9 @@ impl Config {
     fn stages(&self, stream: StreamConfig, warnings: &mut Vec<String>) -> Vec<Stage> {
         let mut stages = Vec::with_capacity(self.chain.len());
         for (index, node) in self.chain.iter().enumerate() {
+            if node.bypassed() {
+                continue;
+            }
             let at = format!("chain[{index}]");
             match node {
                 Node::Preamp { gain_db, .. } => {

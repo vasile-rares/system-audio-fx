@@ -23,6 +23,9 @@ pub mod method {
     pub const SAVE: &str = "save";
     pub const DEVICES: &str = "devices";
     pub const DEVICE_RESET: &str = "device_reset";
+    pub const CONFIG_GET: &str = "config_get";
+    pub const CONFIG_SET: &str = "config_set";
+    pub const EFFECT_TYPES: &str = "effect_types";
 }
 
 pub mod code {
@@ -42,6 +45,10 @@ pub mod code {
     /// No endpoint was named and the tray cannot tell which one is meant (D-60).
     pub const NO_ENDPOINT: &str = "no_endpoint";
     pub const BAD_PRESET: &str = "bad_preset";
+    /// `config_set` sent a config that is not valid (the message says why).
+    pub const BAD_CONFIG: &str = "bad_config";
+    /// `config_set` started from a revision that is no longer the current one (D-75).
+    pub const CONFIG_CHANGED: &str = "config_changed";
     pub const INTERNAL: &str = "internal";
 }
 
@@ -183,6 +190,10 @@ pub struct EndpointStatus {
     pub blocks: u64,
     pub swaps: u32,
     pub live_seen: u32,
+    /// The config format the engine understands (`sfx_engine::CONFIG_FORMAT`); 0 when it is older
+    /// than the field, or has not run on this endpoint.
+    #[serde(default)]
+    pub config_format: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meters: Option<Meters>,
     #[serde(default)]
@@ -201,6 +212,7 @@ impl EndpointStatus {
             blocks: 0,
             swaps: 0,
             live_seen: 0,
+            config_format: 0,
             meters: None,
             live: Vec::new(),
         }
@@ -318,6 +330,47 @@ pub struct SaveResult {
     pub values: u32,
 }
 
+/// What `config_get` answers: the chain the engine plays, for the interface to edit.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigGetResult {
+    /// Names the file text this config was read from; `config_set` must send it back (D-75).
+    pub revision: String,
+    /// The endpoint has a config file of its own; otherwise it follows `config.json`.
+    pub own_config: bool,
+    /// The config as the engine hears it: the file with the live values laid over it. The
+    /// format is the engine's (`sfx_engine::Config`), opaque to this crate.
+    pub config: Value,
+    /// How many live values were laid over the file's values.
+    pub live_values: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigSetParams {
+    /// The `revision` of the `config_get` the new config started from, or [`REVISION_NONE`]
+    /// when the endpoint had no config at all.
+    pub revision: String,
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigSetResult {
+    /// The revision of the file just written.
+    pub revision: String,
+    /// Things the engine will not do exactly as written (values limited, options without effect).
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+/// What `effect_types` answers: the effects the engine can build.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EffectTypesResult {
+    /// A list of `sfx_engine::EffectType`, opaque to this crate.
+    pub effect_types: Value,
+}
+
+/// The revision of "no config file at all".
+pub const REVISION_NONE: &str = "none";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -334,6 +387,27 @@ mod tests {
             parse(&line),
             json!({"event": "hello", "app": "sfx-tray", "protocol_version": PROTOCOL_VERSION})
         );
+    }
+
+    #[test]
+    fn config_messages_round_trip_and_keep_the_config_as_it_is() {
+        let result = ConfigGetResult {
+            revision: "00ff".into(),
+            own_config: true,
+            config: json!({"version": 1, "chain": []}),
+            live_values: 2,
+        };
+        let line = serde_json::to_string(&result).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ConfigGetResult>(&line).unwrap(),
+            result
+        );
+
+        let params: ConfigSetParams =
+            serde_json::from_value(json!({"revision": "none", "config": {"version": 1}})).unwrap();
+        assert_eq!(params.revision, REVISION_NONE);
+        let done: ConfigSetResult = serde_json::from_value(json!({"revision": "ab"})).unwrap();
+        assert!(done.warnings.is_empty());
     }
 
     #[test]
@@ -410,6 +484,7 @@ mod tests {
                 blocks: 1234,
                 swaps: 1,
                 live_seen: 2,
+                config_format: 2,
                 meters: Some(Meters {
                     in_peak: vec![0.5, 0.4],
                     in_rms: vec![0.1, 0.1],
@@ -425,6 +500,14 @@ mod tests {
         };
         let text = serde_json::to_string(&status).unwrap();
         assert_eq!(serde_json::from_str::<StatusResult>(&text).unwrap(), status);
+    }
+
+    #[test]
+    fn an_older_tray_answer_without_a_format_reads_as_zero() {
+        let old = r#"{ "id": "default", "engine": "active", "sample_rate": 48000, "channels": 2,
+            "heartbeat": 1, "blocks": 2, "swaps": 0, "live_seen": 0 }"#;
+        let endpoint: EndpointStatus = serde_json::from_str(old).unwrap();
+        assert_eq!(endpoint.config_format, 0);
     }
 
     #[test]

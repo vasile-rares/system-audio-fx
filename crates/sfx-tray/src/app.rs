@@ -28,7 +28,12 @@ pub enum Outcome {
     Open(PathBuf),
     /// Open this address (a `ms-settings:` page) the way the Start menu would.
     OpenUri(String),
+    /// Start this program (the interface); the tray keeps it to one window.
+    Launch(PathBuf),
 }
+
+/// The interface, installed next to the tray.
+const INTERFACE_EXE: &str = "sfx-ui.exe";
 
 /// The Settings page with the "Audio enhancements" switch of every device.
 const SOUND_SETTINGS: &str = "ms-settings:sound";
@@ -256,6 +261,7 @@ impl App {
                 self.call(device.as_deref(), method::PRESET_APPLY, params)?;
                 Ok(Outcome::Done)
             }
+            Action::OpenInterface => Ok(Outcome::Launch(self.exe.with_file_name(INTERFACE_EXE))),
             Action::OpenPresetsFolder => {
                 std::fs::create_dir_all(&self.locations.presets_dir)
                     .map_err(|e| format!("cannot make the presets folder: {e}"))?;
@@ -680,6 +686,15 @@ mod tests {
         assert!(fixture.app.model().autostart);
         fixture.app.perform(&Action::ToggleAutostart).unwrap();
         assert!(!fixture.app.model().autostart);
+    }
+
+    #[test]
+    fn open_interface_names_the_program_next_to_the_tray() {
+        let fixture = Fixture::new("interface");
+        assert_eq!(
+            fixture.app.perform(&Action::OpenInterface).unwrap(),
+            Outcome::Launch(PathBuf::from(r"C:\x\sfx-ui.exe"))
+        );
     }
 
     #[test]

@@ -55,6 +55,15 @@ pub enum Command {
     /// The endpoints the tray manages (the ones that have our APO registered).
     #[command(subcommand)]
     Device(DeviceCommand),
+    /// The chain the engine plays, as the interface reads and writes it (D-75).
+    #[command(subcommand)]
+    Config(ConfigCommand),
+    /// Lists the effect types the engine can build, with their parameters and ranges.
+    EffectTypes {
+        /// Prints the tray's answer as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Saves the sound as it is now. Without a name: into the config file (the live values
     /// become part of it). With a name: as a new preset, leaving the config and the live
     /// values as they are.
@@ -72,6 +81,19 @@ pub enum PresetCommand {
     List,
     /// Writes a preset into the config file and forgets the live values.
     Apply { name: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommand {
+    /// Prints the revision, then the config with the live values laid over it.
+    Get,
+    /// Replaces the whole config with the JSON in a file, if the file is still at `--revision`
+    /// (from `config get`; `none` when the endpoint has no config).
+    Set {
+        file: std::path::PathBuf,
+        #[arg(long)]
+        revision: String,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -117,6 +139,44 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
             let applied = client.preset_apply(&name).context("apply was refused")?;
             writeln!(out, "preset {} applied", applied.name)?;
         }
+        Command::Config(ConfigCommand::Get) => {
+            let got = client.config_get()?;
+            writeln!(out, "revision {}", got.revision)?;
+            writeln!(
+                out,
+                "{}",
+                if got.own_config {
+                    "own config file"
+                } else {
+                    "follows config.json"
+                }
+            )?;
+            writeln!(out, "{} live values laid over the file", got.live_values)?;
+            writeln!(out, "{}", serde_json::to_string_pretty(&got.config)?)?;
+        }
+        Command::Config(ConfigCommand::Set { file, revision }) => {
+            let text = std::fs::read_to_string(&file)
+                .with_context(|| format!("cannot read {}", file.display()))?;
+            let config: serde_json::Value = serde_json::from_str(&text)
+                .with_context(|| format!("{} is not JSON", file.display()))?;
+            let done = client
+                .config_set(&revision, &config)
+                .context("config set was refused")?;
+            writeln!(out, "config written, revision {}", done.revision)?;
+            for warning in done.warnings {
+                writeln!(out, "warning: {warning}")?;
+            }
+        }
+        Command::EffectTypes { json } => {
+            let types = client.effect_types()?.effect_types;
+            if json {
+                writeln!(out, "{}", serde_json::to_string_pretty(&types)?)?;
+            } else {
+                let types: Vec<sfx_engine::EffectType> = serde_json::from_value(types)
+                    .context("the tray's answer is not a list of effect types")?;
+                write!(out, "{}", render_effect_types(&types))?;
+            }
+        }
         Command::Device(DeviceCommand::List) => {
             write!(out, "{}", render_devices(&client.devices()?))?;
         }
@@ -159,6 +219,29 @@ fn db(level: f32) -> String {
 fn db_list(levels: &[f32]) -> String {
     let items: Vec<String> = levels.iter().map(|&l| db(l)).collect();
     format!("{} dB", items.join(" "))
+}
+
+fn render_effect_types(types: &[sfx_engine::EffectType]) -> String {
+    let spec = |p: &sfx_engine::ParamSpec| {
+        format!(
+            "{} {}..{} {} (default {})",
+            p.key, p.min, p.max, p.unit, p.default
+        )
+    };
+    let mut text = String::new();
+    for effect in types {
+        let _ = writeln!(text, "{}  ({})", effect.kind, effect.name);
+        for param in &effect.params {
+            let _ = writeln!(text, "    {}", spec(param));
+        }
+        for band in &effect.band_types {
+            let _ = writeln!(text, "    band {}  ({})", band.kind, band.name);
+            for param in &band.params {
+                let _ = writeln!(text, "        {}", spec(param));
+            }
+        }
+    }
+    text
 }
 
 fn render_presets(list: &PresetsResult) -> String {
@@ -271,6 +354,7 @@ mod tests {
             blocks: 1234,
             swaps: 1,
             live_seen: 2,
+            config_format: 2,
             meters: Some(Meters {
                 in_peak: vec![0.5, 0.0],
                 in_rms: vec![0.25, 0.0],

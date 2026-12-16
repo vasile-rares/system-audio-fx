@@ -170,6 +170,9 @@ pub struct Status {
     pub cpu_permille: AtomicU32,
     /// Live values the engine has noticed so far (a diagnostic for the tray and the tests).
     pub live_seen: AtomicU32,
+    /// `sfx_engine::CONFIG_FORMAT` of the engine that wrote this file; 0 when the engine is older
+    /// than the field. It sits in what was padding, so the layout did not change.
+    pub config_format: AtomicU32,
     pub blocks: AtomicU64,
 }
 

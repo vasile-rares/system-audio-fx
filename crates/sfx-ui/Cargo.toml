@@ -1,0 +1,23 @@
+[package]
+name = "sfx-ui"
+description = "The interface: chain editor, EQ curve, presets, meters (GPUI)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+# Pre-1.0: exact versions, upgraded only on purpose, never mixed with a fork (D-74).
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = "=1.0.0"
+sfx-engine = { path = "../sfx-engine" }
+sfx-ipc = { path = "../sfx-ipc" }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+sfx-tray = { path = "../sfx-tray" }
+
+[lints]
+workspace = true

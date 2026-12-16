@@ -10,6 +10,7 @@ members = [
     "crates/sfx-install-service",
     "crates/sfx-ipc",
     "crates/sfx-tray",
+    "crates/sfx-ui",
     "crates/sfx-wav-cli",
 ]
 

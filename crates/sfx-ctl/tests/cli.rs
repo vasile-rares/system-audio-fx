@@ -204,3 +204,52 @@ fn presets_are_listed_applied_and_saved_from_the_command_line() {
     );
     server.stop();
 }
+
+#[test]
+fn config_get_then_set_round_trips_and_a_stale_revision_fails() {
+    let setup = Setup::new("config");
+    let server = setup.start();
+
+    let got = setup.ctl(&["config", "get"]);
+    assert!(got.status.success(), "{}", stderr(&got));
+    let text = stdout(&got);
+    let revision = text
+        .lines()
+        .next()
+        .and_then(|line| line.strip_prefix("revision "))
+        .unwrap()
+        .to_string();
+    assert!(text.contains("\"gain_db\": -3"), "{text}");
+
+    let file = setup.dir.join("new.json");
+    fs::write(
+        &file,
+        r#"{ "version": 1, "chain": [ { "type": "balance", "id": "bal", "balance": 0.5 } ] }"#,
+    )
+    .unwrap();
+    let file = file.to_str().unwrap();
+    let set = setup.ctl(&["config", "set", file, "--revision", &revision]);
+    assert!(set.status.success(), "{}", stderr(&set));
+
+    let stale = setup.ctl(&["config", "set", file, "--revision", &revision]);
+    assert!(!stale.status.success());
+    assert!(
+        stderr(&stale).contains("config_changed"),
+        "{}",
+        stderr(&stale)
+    );
+    server.stop();
+}
+
+#[test]
+fn effect_types_lists_the_three_effects() {
+    let setup = Setup::new("types");
+    let server = setup.start();
+    let output = setup.ctl(&["effect-types"]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let text = stdout(&output);
+    for kind in ["preamp", "eq", "balance", "band peaking", "gain_db -60..24"] {
+        assert!(text.contains(kind), "{kind} missing in {text}");
+    }
+    server.stop();
+}

@@ -19,7 +19,7 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
 | M4 | Tray service and IPC | done on the desktop (D-45..D-62); laptop not retested |
 | M5 | Install service | done: steps 1-6 run on the desktop (D-66..D-73) |
-| M6 | Interface | |
+| M6 | Interface | in progress: step 1 (spike) done, step 2 (pipe) done in code (D-76), steps 1-5 done (D-76..D-80), step 6 (real test) next |
 | M7 | Next effects | |
 | M8 | External plugins (CLAP, VST3) | |
 | M9 | AI features | |
@@ -112,8 +112,10 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
   reinstall tests pass; a real driver update on the HyperX gave it a new endpoint GUID, so the service now
   follows a device to its new endpoint, by itself, twice in one real update. The old scripts are deleted.
   Measured: the repaired slot only takes effect after an audio restart, so the service now restarts audio by itself (D-72, run on the desktop: repaired and audible again about 3 s later, the cooldown and the balloon seen). M5 is done; next: M6 (interface).
-- **Open questions:** the UI framework and the licence are decided later (the config format is
-  decided, D-35).
+- **M6 in progress:** decided with `/grilling` (D-74, D-75): GPUI `=0.3.0` with `gpui-component
+  =1.0.0`, steps listed under M6 below; step 1 (the spike) is built (`sfx-ui`: GPUI window, five draggable EQ points, light/dark/follow-Windows theme, frames per second shown; debug and `--release` builds clean, clippy and 2 tests pass) and the owner looked at it: it works well ("merge frumos"), so GPUI stays (D-74). **Step 2 is done in code** (D-76): `config_get`, `config_set` and `effect_types` in the tray, a revision that is a hash of the file, `sfx-engine::catalog`, `PipeClient` methods and `sfx-ctl config get|set` / `effect-types`; 644 tests pass; not run against the real tray on the desktop yet. **Step 3 is done** (D-77): the curve comes from `sfx-engine` (`Node::response_db`, `Band::response_db`, `ParametricEq::response_db`), and matches a real sine through the real graph within 0.05 dB; 649 tests pass. **Step 4 is done** (D-78, D-79): the library `sfx-ui` (`Chain`, `Catalog`, `Axes`, `Link`), the new `bypass` field of a node, the window now draws the engine's curve and drags through `Chain`; 676 tests pass. **Step 5 is done** (D-80): the real screens in `sfx-ui` (signal path with drag-to-reorder, bypass and remove, EQ plot with typed values, preamp and balance faders, meters, device and preset menus, notices, light and dark), the tray item "Open interface", and `examples/dev_tray.rs` to run the window without the real tray; checked by eye with screenshots against that stand-in, and the workspace tests, clippy and fmt pass. Next: step 6 (the owner builds a preset from scratch on the desktop; the running tray must be the new build).
+- **Open questions:** the licence is decided later (the config format is decided, D-35; the UI
+  framework, D-74).
 - **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
 
 Updated at the end of every task, together with [ARCHITECTURE.md](ARCHITECTURE.md) and
@@ -299,6 +301,26 @@ tested with a fake, `clap` subcommands, atomic file writes.
 - Talks only to the tray service.
 
 **Done when:** a regular user can build and save a preset without touching a file.
+
+Decided with `/grilling` (D-74, D-75). Steps, each building and passing the checks:
+
+1. **Spike GPUI** - **done**, the owner approved it: on the desktop: a window with the EQ curve dragged with the mouse on fixed data.
+   Passes if: clean build on Windows 11, 60 fps while dragging, text and DPI right, light and dark
+   theme. If it fails, Slint (D-74).
+2. **Pipe** - **done in code** (D-76): `config_get`, `config_set`, `effect_types`, a revision instead of a counter; tested over a real pipe, not yet against the tray on the desktop.
+3. **Frequency response** - **done** (D-77): `Coefficients::magnitude_db` already existed in `sfx-dsp`; the new `response_db` on `ParametricEq`, `Band` and `Node` in `sfx-engine` gives the curve of the filters that run, tested against the real engine.
+4. **`sfx-ui`, model and client** - **done** (D-78, D-79): chain state with its edits, the plot's geometry, the pipe thread (tested against a real tray server), and the `bypass` field in the config.
+5. **`sfx-ui`, screens** - **done** (D-80): chain list with reorder, EQ curve, preamp, balance, presets, device
+   selector, meters; "Open interface" in the tray menu. Left for later: tooltips, Escape closes menus,
+   window size remembered.
+6. **Real test** on the desktop: build a preset from scratch without touching a file. **Started:** the new tray and window run on the desktop and connect (HyperX Cloud 2, "Processing", meters follow the real audio); idle cost while meters move: window about 8 % of one core, tray about 5 %. The owner's test (build a preset, judge the drag feel) is pending. First finding: `bypass` did nothing because the installed DLL was older than the config format; the engine now publishes `CONFIG_FORMAT` and the window warns (D-81); the DLL must be updated with `sfx-install-service update`. Done on the desktop: after the update `bypass` works.
+
+Later in M6, each grilled when reached: spectrum before/after (the engine fills the reserved words
+of the shared memory, FFT in the interface), A/B, CPU and latency per effect (needs `cpu_permille`
+and `MODE_FAULTED`, still unwritten), undo.
+
+**Rust:** a second kind of GUI framework (retained state with `Entity` and `Context`), pinning a
+pre-1.0 dependency, a background thread feeding the UI, a pure model behind a thin view.
 
 ## M7 · Next effects
 

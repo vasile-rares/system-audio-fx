@@ -2,6 +2,7 @@
 
 use sfx_ipc::protocol::PresetsResult;
 
+pub const OPEN_INTERFACE_ID: &str = "open-interface";
 pub const OPEN_FOLDER_ID: &str = "open-presets-folder";
 pub const OPEN_SOUND_SETTINGS_ID: &str = "open-sound-settings";
 pub const AUTOSTART_ID: &str = "autostart";
@@ -104,6 +105,8 @@ pub enum Action {
         device: Option<String>,
         name: String,
     },
+    /// The window of `sfx-ui` (M6): the chain editor.
+    OpenInterface,
     OpenPresetsFolder,
     /// The Windows page where "Audio enhancements" is switched (D-64).
     OpenSoundSettings,
@@ -114,6 +117,7 @@ pub enum Action {
 /// What the click on the item with this id means.
 pub fn action_for(id: &str) -> Option<Action> {
     match id {
+        OPEN_INTERFACE_ID => Some(Action::OpenInterface),
         OPEN_FOLDER_ID => Some(Action::OpenPresetsFolder),
         OPEN_SOUND_SETTINGS_ID => Some(Action::OpenSoundSettings),
         AUTOSTART_ID => Some(Action::ToggleAutostart),
@@ -212,6 +216,7 @@ mod tests {
                 name: "Bass boost".into()
             })
         );
+        assert_eq!(action_for(OPEN_INTERFACE_ID), Some(Action::OpenInterface));
         assert_eq!(action_for(OPEN_FOLDER_ID), Some(Action::OpenPresetsFolder));
         assert_eq!(
             action_for(OPEN_SOUND_SETTINGS_ID),

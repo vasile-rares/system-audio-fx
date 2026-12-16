@@ -188,6 +188,33 @@ impl ParametricEq {
         if peak.is_finite() { peak } else { 0.0 }
     }
 
+    /// The combined response of the bands, in dB, at each of `freqs_hz`, for a stream at
+    /// `sample_rate`: the curve of the filters that really run, with the values limited as the
+    /// engine limits them. A frequency that is not a finite number gives 0 dB. Not for the
+    /// audio thread.
+    pub fn response_db(&self, freqs_hz: &[f32], sample_rate: u32) -> Vec<f32> {
+        let sample_rate = f64::from(sample_rate);
+        let coefficients: Vec<Coefficients> = self
+            .bands
+            .iter()
+            .map(|band| band.coefficients(sample_rate))
+            .collect();
+        freqs_hz
+            .iter()
+            .map(|&freq| {
+                let db: f64 = coefficients
+                    .iter()
+                    .map(|c| c.magnitude_db(f64::from(freq), sample_rate))
+                    .sum();
+                if freq.is_finite() && db.is_finite() {
+                    db as f32
+                } else {
+                    0.0
+                }
+            })
+            .collect()
+    }
+
     /// The preamp gain, in dB (zero or negative), that keeps a full-scale sine from going
     /// above full scale after this EQ. Worst case: music rarely sits on the peak
     /// frequency, so this can be a little more cautious than necessary.

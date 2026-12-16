@@ -328,3 +328,37 @@ fn a_client_can_list_the_devices_and_name_one_over_the_pipe() {
     );
     server.stop();
 }
+
+#[test]
+fn the_interface_can_read_edit_and_write_the_chain_through_the_pipe() {
+    let setup = Setup::new("config");
+    let server = setup.start();
+    let mut client = setup.client();
+
+    let types: Vec<sfx_engine::EffectType> =
+        serde_json::from_value(client.effect_types().unwrap().effect_types).unwrap();
+    assert_eq!(types.len(), 3);
+
+    let got = client.config_get().unwrap();
+    let mut config = got.config.clone();
+    config["chain"][0]["gain_db"] = json!(-8.0);
+    config["chain"]
+        .as_array_mut()
+        .unwrap()
+        .push(types[2].default_node.clone());
+
+    let done = client.config_set(&got.revision, &config).unwrap();
+    assert_ne!(done.revision, got.revision);
+    let again = client.config_get().unwrap();
+    assert_eq!(again.revision, done.revision);
+    assert_eq!(again.config["chain"][0]["gain_db"], -8.0);
+    assert_eq!(again.config["chain"][1]["type"], "balance");
+
+    // A second editor that still holds the first revision is told to read again.
+    let error = client.config_set(&got.revision, &config).unwrap_err();
+    assert!(
+        matches!(&error, ClientError::Remote { code: c, .. } if c == code::CONFIG_CHANGED),
+        "{error}"
+    );
+    server.stop();
+}

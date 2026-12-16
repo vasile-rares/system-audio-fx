@@ -11,21 +11,21 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering::{AcqRel, Acquire};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::de::DeserializeOwned;
-use sfx_engine::Config;
+use sfx_engine::{Config, StreamConfig, effect_types};
 use sfx_ipc::layout::{
     LiveCursor, METER_CHANNELS, MODE_ACTIVE, MODE_BYPASS, MODE_FAULTED, MODE_STOPPED, key_hash,
 };
 use sfx_ipc::paths::{self, DEFAULT_ENDPOINT, normalize_endpoint_id};
 use sfx_ipc::protocol::{
-    ClearResult, DeviceEntry, DeviceResetResult, DevicesResult, EndpointStatus, EngineState,
-    LiveValue, Meters, ParamsResult, PresetApplied, PresetEntry, PresetParams, PresetsResult,
-    Request, Response, SaveParams, SaveResult, SaveTarget, SetParams, SetResult, StatusResult,
-    code, method,
+    ClearResult, ConfigGetResult, ConfigSetParams, ConfigSetResult, DeviceEntry, DeviceResetResult,
+    DevicesResult, EffectTypesResult, EndpointStatus, EngineState, LiveValue, Meters, ParamsResult,
+    PresetApplied, PresetEntry, PresetParams, PresetsResult, REVISION_NONE, Request, Response,
+    SaveParams, SaveResult, SaveTarget, SetParams, SetResult, StatusResult, code, method,
 };
 use sfx_ipc::{IpcError, SharedFile};
 
@@ -124,6 +124,8 @@ pub struct Service {
     presets: PresetStore,
     probe: Duration,
     devices: Arc<dyn DeviceSource>,
+    /// Held while `config_set` compares the revision and writes, so two of them cannot both pass.
+    config_writes: Mutex<()>,
 }
 
 /// An error that goes back to the client as `{code, message}`.
@@ -138,6 +140,7 @@ impl Service {
             locations,
             probe: DEFAULT_PROBE,
             devices: Arc::new(NoDevices),
+            config_writes: Mutex::new(()),
         }
     }
 
@@ -183,6 +186,15 @@ impl Service {
             method::SAVE => self
                 .target(endpoint)
                 .and_then(|t| self.save(&t, params))
+                .map(|r| Response::success(id, &r)),
+            method::EFFECT_TYPES => Ok(Response::success(id, &Self::effect_types())),
+            method::CONFIG_GET => self
+                .target(endpoint)
+                .and_then(|t| self.config_get(&t))
+                .map(|r| Response::success(id, &r)),
+            method::CONFIG_SET => self
+                .target(endpoint)
+                .and_then(|t| self.config_set(&t, params))
                 .map(|r| Response::success(id, &r)),
             method::DEVICE_RESET => self
                 .target(endpoint)
@@ -548,6 +560,71 @@ impl Service {
         Ok(SetResult { path, value })
     }
 
+    fn effect_types() -> EffectTypesResult {
+        EffectTypesResult {
+            effect_types: serde_json::to_value(effect_types()).unwrap_or_default(),
+        }
+    }
+
+    /// The chain the engine plays: the endpoint's file with the live values laid over it, and the
+    /// revision of the file for `config_set` to send back (D-75).
+    fn config_get(&self, target: &Target) -> Result<ConfigGetResult, Failure> {
+        let (text, config) = self.read_config_text(target)?;
+        let (laid, values) = self.live_values(target, &config);
+        let heard = config.with_values(&laid);
+        Ok(ConfigGetResult {
+            revision: revision_of(&text),
+            own_config: target.id != DEFAULT_ENDPOINT
+                && self.locations.config_of(&target.id).is_file(),
+            config: serde_json::to_value(&heard)
+                .map_err(|e| (code::INTERNAL, format!("cannot describe the config: {e}")))?,
+            live_values: u32::try_from(values).unwrap_or(u32::MAX),
+        })
+    }
+
+    /// Replaces the endpoint's config with a whole new one, if nothing else changed the file since
+    /// the revision the client started from. The live values are dropped, as with a preset.
+    fn config_set(
+        &self,
+        target: &Target,
+        params: &serde_json::Value,
+    ) -> Result<ConfigSetResult, Failure> {
+        let ConfigSetParams { revision, config } = parse_params(params)?;
+        let config =
+            Config::parse(&config.to_string()).map_err(|e| (code::BAD_CONFIG, e.to_string()))?;
+        let warnings = config.compile(StreamConfig::new(48_000, 2)).warnings;
+        let text = config.to_json();
+        if Config::parse(&text).is_err() {
+            return Err((code::INTERNAL, "the config could not be written".into()));
+        }
+
+        let _writing = self
+            .config_writes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let current = self.current_revision(target);
+        if current != revision {
+            return Err((
+                code::CONFIG_CHANGED,
+                format!("the config changed (it is now revision {current}); read it again"),
+            ));
+        }
+        write_atomic(&self.locations.config_of(&target.id), &text)
+            .map_err(|e| (code::INTERNAL, format!("cannot write the config: {e}")))?;
+        self.clear_file(&target.id);
+        Ok(ConfigSetResult {
+            revision: revision_of(&text),
+            warnings,
+        })
+    }
+
+    /// The revision of the file the endpoint's engine reads, `none` when there is no such file.
+    fn current_revision(&self, target: &Target) -> String {
+        fs::read_to_string(self.config_file(target))
+            .map(|text| revision_of(&text))
+            .unwrap_or_else(|_| REVISION_NONE.to_string())
+    }
+
     fn clear(&self, target: &Target) -> Result<ClearResult, Failure> {
         self.clear_file(&target.id)
             .map(|generation| ClearResult { generation })
@@ -705,11 +782,18 @@ impl Service {
     }
 
     fn read_config(&self, target: &Target) -> Result<Config, Failure> {
+        self.read_config_text(target).map(|(_, config)| config)
+    }
+
+    /// The text of the endpoint's config file and what it parses to.
+    fn read_config_text(&self, target: &Target) -> Result<(String, Config), Failure> {
         let path = self.config_file(target);
         let no_config = |why: String| (code::NO_CONFIG, why);
         let text = fs::read_to_string(&path)
             .map_err(|e| no_config(format!("cannot read {}: {e}", path.display())))?;
-        Config::parse(&text).map_err(|e| no_config(format!("the config is not valid: {e}")))
+        let config =
+            Config::parse(&text).map_err(|e| no_config(format!("the config is not valid: {e}")))?;
+        Ok((text, config))
     }
 
     /// Paths of the endpoint's config, for naming keys; empty when there is no usable config.
@@ -736,6 +820,15 @@ impl Service {
             })
             .collect()
     }
+}
+
+/// A name for the text of a config file: FNV-1a over its bytes, in hex. It only has to tell one
+/// text from another, so a hand edit of the file changes it as much as a write by the tray does.
+fn revision_of(text: &str) -> String {
+    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}")
 }
 
 fn preset_failure(error: PresetError) -> Failure {
@@ -793,6 +886,7 @@ fn describe(target: &Target, file: &SharedFile, moving: bool, names: &[String]) 
         blocks: status.blocks.load(Acquire),
         swaps: status.swaps.load(Acquire),
         live_seen: status.live_seen.load(Acquire),
+        config_format: status.config_format.load(Acquire),
         meters,
         live,
     }
@@ -806,8 +900,9 @@ mod tests {
     use sfx_ipc::SharedFile;
     use sfx_ipc::layout::{LIVE_ENTRIES, MODE_ACTIVE, MODE_STOPPED, key_hash};
     use sfx_ipc::protocol::{
-        ClearResult, DeviceEntry, DeviceResetResult, DevicesResult, EngineState, ParamsResult,
-        PresetApplied, PresetsResult, SaveResult, SaveTarget, SetResult, StatusResult, code,
+        ClearResult, ConfigGetResult, ConfigSetResult, DeviceEntry, DeviceResetResult,
+        DevicesResult, EngineState, ParamsResult, PresetApplied, PresetsResult, SaveResult,
+        SaveTarget, SetResult, StatusResult, code,
     };
     use std::fs;
     use std::path::PathBuf;
@@ -936,6 +1031,7 @@ mod tests {
             status.sample_rate.store(48_000, Release);
             status.channels.store(2, Release);
             status.mode.store(MODE_ACTIVE, Release);
+            status.config_format.store(2, Release);
             shared.block().meters.out_peak[0].store(0.5_f32.to_bits(), Release);
             let stop = Arc::new(AtomicBool::new(false));
             let flag = Arc::clone(&stop);
@@ -1001,6 +1097,7 @@ mod tests {
 
         let endpoint = &status.endpoints[0];
         assert_eq!(endpoint.engine, EngineState::Active);
+        assert_eq!(endpoint.config_format, 2);
         assert_eq!((endpoint.sample_rate, endpoint.channels), (48_000, 2));
         let meters = endpoint.meters.as_ref().unwrap();
         assert_eq!(meters.out_peak, [0.5, 0.0]);
@@ -2018,5 +2115,211 @@ mod tests {
             .with_config(CONFIG)
             .with_devices(&TWO, None);
         assert!(fixture.service.apply_rules().is_empty());
+    }
+
+    // --- config_get, config_set and effect_types (D-75) ---
+
+    fn get(fixture: &Fixture) -> ConfigGetResult {
+        fixture.result("config_get", Value::Null)
+    }
+
+    fn set_config(fixture: &Fixture, revision: &str, config: Value) -> Response {
+        fixture.call(
+            "config_set",
+            json!({"revision": revision, "config": config}),
+        )
+    }
+
+    const CHAIN: &str = r#"{ "version": 1, "chain": [
+        { "type": "preamp", "id": "pre", "gain_db": -6 },
+        { "type": "eq", "id": "eq1", "bands": [
+            { "type": "peaking", "freq": 1000, "gain_db": 3, "q": 1.5 } ] }
+    ] }"#;
+
+    #[test]
+    fn effect_types_lists_what_the_engine_can_build() {
+        let fixture = Fixture::new("types");
+        let result: sfx_ipc::protocol::EffectTypesResult =
+            fixture.result("effect_types", Value::Null);
+        let types: Vec<sfx_engine::EffectType> =
+            serde_json::from_value(result.effect_types).unwrap();
+        let kinds: Vec<_> = types.iter().map(|t| t.kind.as_str()).collect();
+        assert_eq!(kinds, ["preamp", "eq", "balance"]);
+    }
+
+    #[test]
+    fn config_get_gives_the_file_a_revision_and_says_whose_file_it_is() {
+        let fixture = Fixture::new("cg").with_config(CONFIG);
+        let got = get(&fixture);
+        assert_eq!(got.config["chain"][0]["id"], "pre");
+        assert_eq!(got.config["chain"][0]["gain_db"], -3.0);
+        assert!(!got.own_config, "the endpoint follows config.json");
+        assert_eq!(got.live_values, 0);
+        assert_eq!(
+            get(&fixture).revision,
+            got.revision,
+            "the same text, the same revision"
+        );
+    }
+
+    #[test]
+    fn config_get_lays_the_live_values_over_the_file() {
+        let fixture = Fixture::new("cg-live").with_config(CONFIG);
+        let _engine = FakeEngine::start(&fixture.engine_file());
+        let before = get(&fixture).revision;
+        let _: SetResult = fixture.result("set", json!({"path": "pre.gain_db", "value": -9.0}));
+        let got = get(&fixture);
+        assert_eq!(got.config["chain"][0]["gain_db"], -9.0);
+        assert_eq!(got.live_values, 1);
+        assert_eq!(got.revision, before, "the file did not change");
+    }
+
+    #[test]
+    fn config_get_without_or_with_a_broken_config_says_no_config() {
+        let fixture = Fixture::new("cg-none");
+        assert_eq!(
+            fixture.error_code("config_get", Value::Null),
+            code::NO_CONFIG
+        );
+        let fixture = Fixture::new("cg-bad").with_config("{ not json");
+        assert_eq!(
+            fixture.error_code("config_get", Value::Null),
+            code::NO_CONFIG
+        );
+    }
+
+    #[test]
+    fn config_set_with_the_current_revision_writes_the_file_and_gives_the_next_revision() {
+        let fixture = Fixture::new("cs").with_config(CONFIG);
+        let revision = get(&fixture).revision;
+        let new: Value = serde_json::from_str(CHAIN).unwrap();
+
+        let response = set_config(&fixture, &revision, new);
+        assert!(response.ok, "{response:?}");
+        let done: ConfigSetResult = serde_json::from_value(response.result.unwrap()).unwrap();
+
+        assert_ne!(done.revision, revision);
+        assert_eq!(get(&fixture).revision, done.revision);
+        let written = Config::parse(&fixture.config_text()).unwrap();
+        assert_eq!(written, Config::parse(CHAIN).unwrap());
+    }
+
+    #[test]
+    fn config_set_after_another_change_is_refused_and_writes_nothing() {
+        let fixture = Fixture::new("cs-stale").with_config(CONFIG);
+        let revision = get(&fixture).revision;
+        // Something else (a hand edit, an application rule, sfx-ctl) changed the file.
+        fs::write(&fixture.locations.config, CHAIN).unwrap();
+
+        let response = set_config(&fixture, &revision, serde_json::from_str(CONFIG).unwrap());
+
+        assert!(!response.ok);
+        assert_eq!(response.error.unwrap().code, code::CONFIG_CHANGED);
+        assert_eq!(fixture.config_text(), CHAIN);
+    }
+
+    #[test]
+    fn a_stale_config_set_cannot_be_repeated_with_the_revision_it_gave() {
+        let fixture = Fixture::new("cs-twice").with_config(CONFIG);
+        let revision = get(&fixture).revision;
+        let new: Value = serde_json::from_str(CHAIN).unwrap();
+        assert!(set_config(&fixture, &revision, new.clone()).ok);
+        let again = set_config(&fixture, &revision, new);
+        assert_eq!(again.error.unwrap().code, code::CONFIG_CHANGED);
+    }
+
+    #[test]
+    fn config_set_refuses_a_config_the_engine_would_not_read() {
+        let fixture = Fixture::new("cs-bad").with_config(CONFIG);
+        let revision = get(&fixture).revision;
+        for bad in [
+            json!({"version": 1, "chain": [{"type": "reverb"}]}),
+            json!({"version": 2, "chain": []}),
+            json!({"version": 1, "chain": [
+                {"type": "preamp", "id": "a b", "gain_db": 0}]}),
+            json!({"version": 1, "chain": [
+                {"type": "preamp", "id": "x", "gain_db": 0},
+                {"type": "balance", "id": "x", "balance": 0}]}),
+            json!("a string"),
+        ] {
+            let response = set_config(&fixture, &revision, bad.clone());
+            assert!(!response.ok, "{bad}");
+            assert_eq!(response.error.unwrap().code, code::BAD_CONFIG, "{bad}");
+        }
+        assert_eq!(fixture.config_text(), CONFIG);
+        assert_eq!(
+            fixture.error_code("config_set", json!({"revision": "x"})),
+            code::BAD_PARAMS
+        );
+    }
+
+    #[test]
+    fn config_set_passes_on_the_warnings_of_the_compiler() {
+        let fixture = Fixture::new("cs-warn").with_config(CONFIG);
+        let revision = get(&fixture).revision;
+        let loud = json!({"version": 1, "chain": [{"type": "preamp", "gain_db": 99}]});
+        let done: ConfigSetResult =
+            serde_json::from_value(set_config(&fixture, &revision, loud).result.unwrap()).unwrap();
+        assert!(!done.warnings.is_empty(), "{done:?}");
+    }
+
+    #[test]
+    fn config_set_can_make_the_first_config_but_only_when_there_is_none() {
+        let fixture = Fixture::new("cs-first");
+        let new: Value = serde_json::from_str(CHAIN).unwrap();
+        assert!(set_config(&fixture, sfx_ipc::protocol::REVISION_NONE, new.clone()).ok);
+        assert!(Config::parse(&fixture.config_text()).is_ok());
+        // Now there is a file, so "none" is out of date.
+        let again = set_config(&fixture, sfx_ipc::protocol::REVISION_NONE, new);
+        assert_eq!(again.error.unwrap().code, code::CONFIG_CHANGED);
+    }
+
+    #[test]
+    fn config_set_drops_the_live_values_and_raises_the_generation() {
+        let fixture = Fixture::new("cs-live").with_config(CONFIG);
+        let (_engine, shared) = alive(&fixture);
+        let _: SetResult = fixture.result("set", json!({"path": "pre.gain_db", "value": -9.0}));
+        let revision = get(&fixture).revision;
+        let before = shared.block().header.generation.load(Acquire);
+
+        let new: Value = serde_json::from_str(CHAIN).unwrap();
+        assert!(set_config(&fixture, &revision, new).ok);
+
+        assert_eq!(shared.block().live.get(key_hash("pre.gain_db")), None);
+        assert_eq!(shared.block().header.generation.load(Acquire), before + 1);
+    }
+
+    #[test]
+    fn config_set_works_without_a_running_engine() {
+        let fixture = Fixture::new("cs-idle").with_config(CONFIG);
+        let revision = get(&fixture).revision;
+        assert!(set_config(&fixture, &revision, serde_json::from_str(CHAIN).unwrap()).ok);
+        assert!(!fixture.engine_file().exists(), "no engine file is made");
+    }
+
+    #[test]
+    fn config_set_on_an_endpoint_writes_its_own_file_and_leaves_the_shared_one() {
+        let fixture = Fixture::new("cs-device")
+            .with_config(CONFIG)
+            .with_devices(&TWO, None);
+        let got: ConfigGetResult = fixture.result_for(HYPERX, "config_get", Value::Null);
+        assert!(!got.own_config);
+
+        let response = fixture.call_for(
+            Some(HYPERX),
+            "config_set",
+            json!({"revision": got.revision, "config": serde_json::from_str::<Value>(CHAIN).unwrap()}),
+        );
+        assert!(response.ok, "{response:?}");
+
+        assert_eq!(
+            fixture.config_text(),
+            CONFIG,
+            "the shared default is untouched"
+        );
+        assert!(fixture.text_of(HYPERX).contains("eq1"));
+        let after: ConfigGetResult = fixture.result_for(HYPERX, "config_get", Value::Null);
+        assert!(after.own_config);
+        assert!(!fixture.endpoint_file_of(MONITOR).exists());
     }
 }

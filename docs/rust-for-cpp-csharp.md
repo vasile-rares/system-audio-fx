@@ -699,6 +699,91 @@ channels of a surround frame.
 - **`let Some(x) = opt else { return };`:** unpacks or leaves the function in one line, like a C#
   guard clause `if (opt is not { } x) return;`.
 
+## A GUI that owns its state, pinning a pre-1.0 crate (M6 step 1)
+
+- **`Entity<T>` and `Context<T>` (GPUI):** the view (`EqSpike`) is not a global object; GPUI keeps it
+  in an `Entity` and hands a `&mut Context<Self>` to `render` and to every event handler. Changing
+  a field and calling `cx.notify()` asks for a new frame, like `INotifyPropertyChanged` / `StateHasChanged`
+  in C#, but explicit. `cx.listener(|this, event, window, cx| ...)` turns a closure into a handler that
+  gets `&mut EqSpike` as `this`; it replaces a C# event handler that captures `this`.
+- **`render` is cheap and runs often:** it builds a tree of `div()`s from the current state each frame
+  (a description, not widgets that live on, as in WPF or Qt). The `canvas(prepaint, paint)` element is
+  the escape hatch where we draw the curve ourselves with `PathBuilder` and `paint_quad`.
+- **`move` closures:** `canvas(..., move |...| paint_plot(.., &bands, ..))` takes ownership of the
+  `bands` clone made just before it, so the closure can outlive `render` (C++ `[=]` capture by value,
+  C# captures by reference, which Rust does not allow here).
+- **`"=0.3.0"` in `Cargo.toml`:** an exact version. A normal `"0.3.0"` means "compatible", which for
+  `0.x` already allows `0.3.9` but never `0.4`; with `=` not even a patch release comes in, which is
+  what we want for a library that may break between releases (D-74), like pinning a NuGet package.
+- **`let Some(i) = self.dragging else { return };`** again, here to leave a handler early.
+
+## A lock that guards nothing but an order of events, a hash with `fold` (M6 step 2)
+
+- **`Mutex<()>`:** a mutex that holds no data, only the right to run a block alone (C++ `std::mutex` +
+  `lock_guard`, C# `lock (obj)`). In Rust the guard returned by `.lock()` releases it when it goes out
+  of scope, so `let _writing = self.config_writes.lock()...;` holds it to the end of the function. The name
+  `_writing` (not `_`) matters: a bare `_` would drop the guard at once.
+- **`PoisonError::into_inner`:** if a thread panicked while holding a mutex, Rust marks it "poisoned" and
+  `lock()` returns an `Err`. Here the lock guards no data, so there is nothing to be left half-done and we
+  just take the guard (`unwrap_or_else(PoisonError::into_inner)`) instead of failing every later call.
+- **`serde_json::Value` as an opaque payload:** `sfx-ipc` carries the config and the catalogue as `Value`
+  (like a C# `JsonElement` or `JObject`) without knowing their types, so it does not depend on
+  `sfx-engine`; the two ends that do know the types convert with `from_value` / `to_value`.
+- **`fold` for a hash:** `bytes().fold(start, |hash, byte| ...)` carries a running value through the
+  bytes, like `Aggregate` in LINQ; `wrapping_mul` is a multiplication that wraps around on overflow instead
+  of panicking, which is what FNV needs.
+
+## Reusing a private mapping through a public method (M6 step 3)
+
+- **`pub(crate)` as a bridge:** `Band::to_eq_band` is visible only inside `sfx-engine`; the public
+  `Band::response_db` calls it and gives callers only the result (like a C# `internal` method behind a
+  `public` one). Outside code never sees `EqBand`, so we can change it freely.
+- **A test that compares two implementations:** `the_curve_is_the_gain_the_real_engine_gives` computes
+  the same thing twice, by formula and by running a sine through the real graph, and fails if they drift
+  apart. The closure `tail` and `flat_map(|n| [x, x])` build an interleaved stereo signal in two lines.
+- **`let Node::Eq { bands, .. } = &config.chain[0] else { panic!(..) };`:** pattern-match an enum variant
+  in a test and bind its fields, like `if (node is Eq eq)` in C#, but the block after `else` must leave.
+
+## A library and a binary in one crate, a worker thread with channels (M6 step 4)
+
+- **`src/lib.rs` + `src/main.rs`:** one package, two targets, found by name: the library `sfx_ui` (testable
+  with no window) and the program `sfx-ui` that uses it as `use sfx_ui::...` (a C# class library plus a
+  small exe that references it). Integration tests in `tests/` link against the library the same way.
+- **`mpsc::channel` and a worker:** `Sender` / `Receiver` are a thread-safe queue (C# `Channel<T>` or a
+  `BlockingCollection`). The window keeps the `Sender` of commands and the `Receiver` of events; the worker
+  thread owns the other ends. When a `Sender` is dropped the `Receiver` learns it (`Disconnected`), which is
+  how the worker stops if the window vanishes.
+- **`Drop` to clean up a thread:** `impl Drop for Link` sends `Stop` and `join`s the thread, like a C#
+  `IDisposable` but called by the compiler at the end of scope, so a test cannot forget to stop it.
+- **`impl Fn() + Send + Sync + 'static`:** the `wake` callback crosses to another thread, so it must be
+  `Send` (movable there) and `Sync` (callable from there) and own what it uses (`'static`); `Arc<dyn Fn()>`
+  shares one such closure (a C# `Action` captured by a thread).
+- **`and_then(&mut pick)`:** a closure that changes its captured state is `FnMut`; passing `&mut pick` lends
+  it to one call without giving it away, so the loop can call it again.
+
+## Building a window out of functions that return elements (M6 step 5)
+
+- **`impl IntoElement`:** a method returns "something that can become an element" without naming its long
+  type, like a C# method returning `IEnumerable<T>` or `var` for a lambda. Each piece of the window
+  (`header`, `rail`, `effect_row`) is such a method, built with chained calls: `div().flex().gap(px(8.0))...`,
+  a fluent builder; every call takes `self` and gives it back, so the whole chain is one expression.
+- **`.when(condition, |d| d.child(..))`:** adds a piece only if the condition holds, in the middle of a
+  chain (a conditional `if` in a C# builder). `.children(option)` takes an `Option`: `None` adds nothing.
+- **Event handlers that touch the view:** `cx.listener(|this, event, window, cx| { ... })` makes a handler
+  that gets `&mut` access to the view (`this`), like a lambda capturing `this` in C#, but the borrow checker
+  makes sure nothing else uses the view at the same time. `Self::on(cx, move |this, _, _| ..)` in our code
+  wraps it so that every click also asks for a new frame (`cx.notify()`), the way `INotifyPropertyChanged`
+  would.
+- **`move` closures in a loop:** each row clones what it needs (`let id = kind.kind.clone();`) before
+  `move |..|`, so every closure owns its own copy; a C# closure captures the variable and shares it, which is
+  the classic loop bug that Rust makes impossible.
+- **A timer that updates the window:** `cx.spawn_in(window, async move |this, cx| loop { timer.await;
+  this.update_in(cx, ..) })` is an async task tied to the window; `this` is a weak handle, and when the
+  window is closed `update_in` returns an error and the loop ends (a C# `async` loop with a
+  `CancellationToken`, but cancelled by the object going away).
+- **`Entity<T>`:** a shared, reference-counted handle to a view or a state kept by the framework
+  (`Entity<InputState>` is a text box), read with `.read(cx)` and changed with `.update(cx, |s, cx| ..)`.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.

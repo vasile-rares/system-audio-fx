@@ -81,6 +81,9 @@ impl LiveLink {
         // The counters belong to this stream; the heartbeat keeps counting up so that a reader
         // can tell the engine is alive.
         status.live_seen.store(0, Release);
+        status
+            .config_format
+            .store(sfx_engine::CONFIG_FORMAT, Release);
         status.blocks.store(0, Release);
         status.swaps.store(0, Release);
         status.mode.store(MODE_ACTIVE, Release);
@@ -179,6 +182,10 @@ mod tests {
         assert_eq!(status.mode.load(Acquire), MODE_ACTIVE);
         assert_eq!(status.sample_rate.load(Acquire), 48_000);
         assert_eq!(status.channels.load(Acquire), 2);
+        assert_eq!(
+            status.config_format.load(Acquire),
+            sfx_engine::CONFIG_FORMAT
+        );
     }
 
     #[test]

@@ -6,6 +6,7 @@
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
 mod buffer;
+mod catalog;
 mod compile;
 mod config;
 mod control;
@@ -16,8 +17,9 @@ mod runner;
 mod stream;
 
 pub use buffer::{AudioBuffer, BufferError};
+pub use catalog::{BandType, EffectType, ParamSpec, effect_types};
 pub use compile::Compiled;
-pub use config::{Band, CONFIG_VERSION, Config, ConfigError, Headroom, Node};
+pub use config::{Band, CONFIG_FORMAT, CONFIG_VERSION, Config, ConfigError, Headroom, Node};
 pub use control::{Controller, Update};
 pub use effect::{Change, Effect, ParamChange, ParamInfo};
 pub use effects::{Balance, BandKind, EqBand, ParametricEq, Preamp};

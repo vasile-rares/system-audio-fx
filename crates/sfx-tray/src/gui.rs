@@ -2,7 +2,7 @@
 //! something is in `app` and `menu`; this file only shows it and passes clicks on.
 
 use std::collections::HashMap;
-use std::process::Command;
+use std::process::{Child, Command};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,8 +19,8 @@ use crate::app::{App, Outcome};
 use crate::hotkeys::{self, Bound};
 use crate::log;
 use crate::menu::{
-    AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, OPEN_SOUND_SETTINGS_ID, PresetItem, Presets,
-    action_for, preset_id,
+    AUTOSTART_ID, EXIT_ID, MenuModel, OPEN_FOLDER_ID, OPEN_INTERFACE_ID, OPEN_SOUND_SETTINGS_ID,
+    PresetItem, Presets, action_for, preset_id,
 };
 use crate::notify::Balloons;
 
@@ -68,6 +68,7 @@ pub fn run(app: &App) -> Result<(), String> {
 
     let mut last_refresh = Instant::now();
     let mut last_look = Instant::now();
+    let mut interface: Option<Child> = None;
     loop {
         if !pump_messages() {
             return Ok(());
@@ -89,6 +90,21 @@ pub fn run(app: &App) -> Result<(), String> {
                     // Explorer hands a `ms-settings:` address to the Settings app.
                     if let Err(e) = Command::new("explorer").arg(&uri).spawn() {
                         log::error(&format!("cannot open {uri}: {e}"));
+                    }
+                }
+                Ok(Outcome::Launch(program)) => {
+                    // One window: a second click while it is open does nothing.
+                    let open = interface
+                        .as_mut()
+                        .is_some_and(|child| matches!(child.try_wait(), Ok(None)));
+                    if !open {
+                        match Command::new(&program).spawn() {
+                            Ok(child) => interface = Some(child),
+                            Err(e) => {
+                                log::error(&format!("cannot start {}: {e}", program.display()));
+                                say("The interface (sfx-ui.exe) is not next to the tray.");
+                            }
+                        }
                     }
                 }
                 Err(why) => log::error(&format!("{action:?} failed: {why}")),
@@ -241,6 +257,12 @@ fn build_menu(model: &MenuModel) -> Result<Menu, tray_icon::menu::Error> {
         }
     }
     menu.append(&PredefinedMenuItem::separator())?;
+    menu.append(&MenuItem::with_id(
+        OPEN_INTERFACE_ID,
+        "Open interface",
+        true,
+        None,
+    ))?;
     menu.append(&MenuItem::with_id(
         OPEN_FOLDER_ID,
         "Open presets folder",

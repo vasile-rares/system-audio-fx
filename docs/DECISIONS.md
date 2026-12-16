@@ -1187,11 +1187,170 @@ no folder given); 620 tests in the workspace. **On the desktop:** after `install
 `c9e83f64.bin` and `dfd03a1c.bin` and logged "removed 2 shared file(s)"; the two live ones and
 `default.bin` stayed.
 
+## D-74 · The interface is built with GPUI (M6)
+
+Decided with `/grilling`. **Decision (owner):** GPUI, with `gpui` and `gpui_platform` at the exact
+version `=0.3.0` from crates.io (pre-1.0, so an upgrade is its own step; no fork, so the types are
+not mixed) and `gpui-component =1.0.0` for the plain controls (it depends on exactly `gpui =0.3.0`);
+the EQ curve, the meters and the chain list are drawn by us. Windows: Direct3D 11 and DirectWrite;
+a `--release` build needs `fxc.exe` of the Windows SDK (present on the desktop, SDK 10.0.26100).
+The theme follows Windows (light or dark). **Safety net:** step 1 of M6 is a spike (a window with the
+EQ curve dragged with the mouse on fixed data); if it fails on build, 60 fps, text or DPI, we go to
+Slint and grill only what changes. **Rejected:** a prototype in all three candidates (the owner had
+decided), Tauri (a JS/TS stack next to Rust), a GPUI fork (a small group of maintainers).
+
+## D-75 · M6 scope, the pipe methods for the interface and how edits apply
+
+**Scope of v1:** chain editor (reorder, bypass, add, remove), EQ curve, preamp, balance, presets,
+a device selector (default: the Windows default device), live meters. Spectrum, A/B, CPU and latency
+per effect and undo come later in M6, each decided when reached; rules per application, shortcuts
+and device registration stay in files and the CLI. **Pipe:** new methods `config_get`,
+`config_set` (the whole chain, validated by the tray with the compiler, written atomically) and
+`effect_types` (the catalogue from `ParamInfo`, so the effects of M7 show up without UI code). Every
+config has a generation number that grows with every write; `config_set` carries the generation it
+started from and is refused if it is no longer current, and the interface reloads with a short
+message when something else changed the config (an app rule, `sfx-ctl`, a shortcut). **Edits are
+live:** a slider uses `set` (glide), a structural change uses `config_set`, no Apply button; a preset
+is saved explicitly and "Revert" goes back to the last preset. Meters come from `status` at about
+30 Hz over the pipe. **Process:** `sfx-tray` starts `sfx-ui.exe` from "Open", one instance, closed
+like a normal window. **Code:** a pure, tested model (chain state, EQ curve, Hz/dB to pixels) and a
+thin GPUI view; the pipe goes through a background thread with the blocking `sfx-ipc` client, no
+`tokio` in the interface; the curve comes from a new frequency-response function in `sfx-dsp`, so
+what is drawn uses the coefficients of what is heard. **Rejected:** a draft with an Apply button
+(the EQ would not answer to the slider), last write wins (a rule's preset could be overwritten
+unseen), small chain operations in the pipe (much more code in the tray now), the interface
+writing preset files itself (breaks "only talks to the service"), reading the mapped file from the
+interface (the layout would leak), formulas written again in the interface (what is seen could drift
+from what is heard).
+
+## D-76 · M6 step 2: the revision of a config is a hash of its file; the catalogue comes from the effects
+
+Refines D-75. **Decision:** `config_get` returns a `revision`, a hash (FNV-1a, 16 hex digits) of the
+text of the file the engine reads, and `config_set` must send it back; `none` stands for "no
+config file yet". The rule is the same as the "generation number" of D-75, but a hash also sees a
+hand edit, a preset applied by a rule or `sfx-ctl`, and a file moved by the install service, which
+a counter kept in the tray would miss, and it needs no state to keep. `config_get` gives the file
+with the live values laid over it (what is heard), `config_set` refuses a stale revision
+(`config_changed`) or a config the engine would not read (`bad_config`: the strict parse of
+`sfx_engine::Config`), passes on the compiler's warnings, writes the endpoint's own file
+atomically and drops the live values like a preset does; two `config_set`s cannot both pass
+(a lock around compare and write). `effect_types` is built in `sfx-engine::catalog` from the
+effects' own `params()`, so ranges cannot differ from what an effect enforces. Nodes need an `id` for
+live sliders (D-47): the interface gives them when it adds an effect. **Rejected:** a counter in the
+tray (blind to hand edits), a counter in the shared file (it exists only while an engine runs),
+the types of the catalogue in `sfx-ipc` (it would have to depend on `sfx-engine`; the pipe carries
+them as JSON values). **Limits:** the compare and a rule's write (`begin_rule`) are not under one lock,
+so a rule that writes in the same few milliseconds can still be overwritten; the next `config_get`
+shows what happened. **Checked:** 22 new tests (catalogue 5, protocol 1, tray 13, over the real pipe
+1, `sfx-ctl` 2); 644 in the workspace (622 before); not yet run on the desktop (the running tray is the
+old build).
+
+## D-77 · M6 step 3: the curve is computed in `sfx-engine`, from the filters that run
+
+Refines D-75 ("a new frequency-response function in `sfx-dsp`"): the function was already there
+(`Coefficients::magnitude_db`, tested to 1e-9 against the theory), so `sfx-dsp` got nothing new. What was
+missing is the step from a config to its filters, which only `sfx-engine` knows (limits, default Q,
+band kinds). **Decision:** `ParametricEq::response_db(freqs, sample_rate)` is the combined curve of the
+bands as the EQ accepted them (values limited like the engine limits them), `Band::response_db` is one
+band's shape and `Node::response_db` the node's curve: an EQ's, a flat line at a preamp's gain, 0 dB for
+a balance (its two sides differ). The sample rate is a parameter because the curve bends near Nyquist
+(the stream's rate comes from `status`). **Rejected:** a curve formula in the interface (D-75), an
+overall chain curve with the automatic headroom (the headroom is a separate gain; the interface can show
+it next to the curve), putting the config-to-filter step in `sfx-dsp` (it would have to know `Config`).
+**Checked:** 5 tests, among them one that runs a sine through the real compiled graph at six
+frequencies and finds the same gain as the curve within 0.05 dB; 649 tests in the workspace.
+
+## D-78 · A node can be bypassed, with a `bypass` field in the config (M6 step 4)
+
+D-75 promised a bypass for each effect in the chain editor, but the config format had none.
+**Decision (owner, `AskUserQuestion`):** every node may carry `"bypass": true` (missing means false and
+is not written back, `version` stays 1, so every old file still reads). The compiler leaves a bypassed
+node out like a neutral one, so live parameters, the plan diff and the glide work as before; a
+bypassed EQ no longer asks for automatic headroom, its curve is flat (`Node::response_db`), and its live
+paths still exist (moving them changes the file's meaning, not the sound). The values stay in the file,
+so switching the node on again gives back what it was. **Rejected:** no bypass in v1, and a bypass
+kept only in the window (it would vanish with the window and never show in presets). **Checked:** 4
+tests (read and write, switch back on, the engine drops it with no warning, live paths stay).
+
+## D-79 · M6 step 4: the interface's logic is a library, `sfx-ui` has a lib and a bin
+
+**Decision:** `sfx-ui` is a library (`catalog`, `chain`, `plot`, `link`) and a thin binary (the GPUI
+window). `Chain` holds the config the tray sent and its edits (add, remove, move, bypass, band edits,
+limited to the catalogue's ranges) and says for each edit whether it is `Live` (the node has an `id`:
+send `set`, it glides) or `Structure` (send the whole chain with `config_set`); new effects get an `id`
+(`preamp-1`, ...) and nodes loaded without one go through `config_set`, nothing is rewritten behind the
+owner's back. `Axes` is the plot's geometry. `Link` is one thread with the blocking `sfx-ipc` client:
+it connects (and again after a loss, every second), loads the config, catalogue, devices and presets,
+asks for `status` about 20 times a second (the tray's answer takes about 40 ms, so 30 Hz is not
+reachable), looks twice a second whether the revision changed (D-76), sends only the latest value of
+each live path, and says a refusal of `status` once. A missing config is an answer (`config: None`): the
+window starts empty and the first push uses `REVISION_NONE`. **Rejected:** `tokio` in the interface,
+one thread per request, polling the config at the meter rate. **Known cost:** `set` goes through the
+tray's `alive_file`, which waits about 40 ms to see the heartbeat move, so a drag sends at most 20-25
+values a second; the engine glides between them, but if it feels slow in step 6 the tray can remember
+a positive check for a moment. **Checked:** 18 unit tests in the library and 7 against a real tray
+server on a real pipe (load, push, stale push, a change by someone else, a burst of live values, no
+config, a tray that starts late and comes back); 676 tests in the workspace.
+
+## D-80 · M6 step 5: the screens, their look and how edits travel
+
+**Decision:** the window is the signal path on the left (Input meter, the effects joined by a line, "Add
+effect", Output meter) and the editor of the selected effect on the right: the EQ curve full width with
+a pill per band and a row of typed values (type, frequency, gain, Q), or one big readout and a fader for
+preamp and balance. Header: engine state, device and preset menus (save as preset there). Look: night
+indigo (`#14131F`, `#1D1B2C`) or lavender paper (`#F1F0F7`), following Windows; one signal pink
+(`#FF5C8A`, deeper on light) used only for the curve, the selected effect and the point being moved;
+meters stay green, amber, red because there the colour is information. Type: Segoe UI Variable with
+equal-width digits, icons from Segoe Fluent Icons, sentence case, no all-caps labels. Edits: a value of a
+node with an `id` goes out as a live `set` (the link coalesces them); adding, removing, moving, bypassing
+and changing a band's kind send the whole chain with `config_set`, one at a time (a second one waits for
+the answer, so its revision is right). A refused `set` (no engine running) falls back to `config_set`; a
+stale revision reloads and says so. The link writes live values into the file after 700 ms of stillness
+(`Event::Saved`), so what you hear is what is saved (D-75). Typed values come from `gpui-component`'s text
+field, parsed with `fmt` on Enter or when the field loses focus. Menus are our own (`deferred` panels over
+a click-catching backdrop). The tray gets "Open interface", which starts `sfx-ui.exe` from its own folder
+and does nothing while that window is open. **Rejected:** a ready-made component kit look (it reads as
+every other app), a theme toggle in the window (follows Windows, D-74), a top bar of tabs per effect (the
+order of effects is the sound, so it is shown as a path), undo (D-75). **Checked:** `sfx-ui` against a
+stand-in tray (`examples/dev_tray.rs`: a real pipe server over a temporary folder, two fake devices, a
+fake engine that moves the meters) with the real window: selecting, dragging a point, typing a frequency,
+reordering, bypass, the device and preset menus, light and dark. Not done yet: tooltips on the icon
+buttons, Escape to close a menu, remembering the window's size; the owner's test on the desktop is step 6.
+
+## D-81 · The engine says which config format it understands; the window warns when it is older
+
+**Decision:** `sfx_engine::CONFIG_FORMAT` (now 2: 1 was the first format, 2 added `bypass`) is a
+level raised with every new config field. The APO writes it into the shared memory when it opens the
+stream (`Status::config_format`, in four bytes that were padding, so `LAYOUT_VERSION` stays 1 and an
+old DLL simply leaves 0), the tray passes it in `status` (`config_format`, default 0), and
+`sfx_ui::engine::is_outdated` is true when an engine is running on the endpoint with a lower level than
+the window's own build. The window then shows an amber strip under the header saying that some
+changes are not heard and how to update (`sfx-install-service update`, as administrator). It was found
+when `bypass` did nothing on the desktop: the installed DLL rejected the file (`unknown field`) and kept
+the last graph, which is the right fallback but was invisible. **Rejected:** a new `LAYOUT_VERSION`
+(the new tray would read an old DLL's file as "not running"), asking the DLL for a version through COM
+(the pipe and shared memory already connect them), refusing the edit in the window (the engine may be
+newer than the window, and a warning is enough). An engine that is not running says nothing, since the
+value in its file may be left over. **Checked:** unit tests for the level, the old JSON without the
+field, the tray's status and the APO publishing it; seen in the window against the stand-in tray.
+
+## D-82 · The window names effects that have no `id` the first time it sends the chain
+
+**Decision:** an effect without an `id` cannot be moved live (the path `<id>.band2.gain_db` has nothing
+to name), so every edit of it sent the whole chain through the file. The owner asked for ids to be added:
+the first time the window sends the chain (`config_set`: any add, remove, move, bypass, or an edit of an
+effect that had no id), `Chain::assign_missing_ids` gives each such effect `<kind>-<n>` (`eq-1`,
+`balance-1`), and from then on its values move live. Opening the window writes nothing; effects that
+already have an `id` keep it. This refines D-79 ("nothing is rewritten behind the owner's back"): the
+rewrite now happens, with the owner's agreement, at the first edit. **Rejected:** assigning on load (the
+file changes just by looking at it, and a shared `config.json` would be rewritten by opening the
+window), a separate "make live" button (one more thing to find for no gain). **Checked:** a unit test
+(ids appear, existing ones stay, the same edit becomes `Live`, a second call changes nothing).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.
 
-- **UI framework:** GPUI, Tauri or Slint. Prototype the EQ curve in each (M6).
 - **Licence:** GPL-3.0, MIT or other. Before the first public release; until then GPL code
   is read-only reference.
 - **External plugins:** in the engine with a watchdog, or in a separate process (M8).

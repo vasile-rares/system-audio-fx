@@ -7,6 +7,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+sfx-engine = { path = "../sfx-engine" }
 sfx-ipc = { path = "../sfx-ipc" }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
