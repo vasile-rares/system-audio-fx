@@ -182,10 +182,10 @@ pub fn run(cli: Cli, out: &mut impl Write) -> Result<()> {
         }
         Command::Device(DeviceCommand::Reset) => {
             let reset = client.device_reset().context("reset was refused")?;
-            if reset.removed {
-                writeln!(out, "{} now follows config.json", reset.id)?;
+            if reset.replaced {
+                writeln!(out, "{} got a fresh copy of config.json", reset.id)?;
             } else {
-                writeln!(out, "{} had no config file of its own", reset.id)?;
+                writeln!(out, "{} had no config file of its own; made one", reset.id)?;
             }
         }
         Command::Save { name, force } => {

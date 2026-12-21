@@ -8,6 +8,7 @@
 //! - `client`: a blocking pipe client, used by `sfx-ctl` and by the tests.
 //! - `paths`: where the files and the pipe live.
 //! - `files`: atomic file writes, shared by the tray and the install service.
+//! - `own_config`: the config file every managed device owns (D-87).
 //! - `install_status`: the status file the install service writes and the tray reads.
 //! - `log`: a log file with levels and rotation, shared by the same two.
 
@@ -19,6 +20,7 @@ pub mod install_status;
 pub mod layout;
 pub mod log;
 mod mapping;
+pub mod own_config;
 pub mod paths;
 pub mod protocol;
 

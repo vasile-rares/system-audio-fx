@@ -5,7 +5,7 @@ is **planned**, and marks each part so the two are never confused. The reasons b
 choices are in [DECISIONS.md](DECISIONS.md); the order of work is in [ROADMAP.md](ROADMAP.md);
 the full background is in [.claude/project.md](../.claude/project.md).
 
-Last updated: M6 step 10 (undo and redo of the chain, D-86); before that M6 step 9 (CPU and latency per effect, `MODE_FAULTED`, D-85); before that M6 step 8 (A/B between two variants of the chain, D-84); before that M6 step 7 (the spectrum before and after the chain, computed in the engine and shown under the editor, D-83); before that M6 step 5 (the screens of `sfx-ui`, D-80) and the engine format check (D-81: the APO publishes `CONFIG_FORMAT` in the shared memory, the window warns when it is older); before that M5 closed (step 6: the install service follows a device to a new endpoint, D-71, restarts audio after a repair, D-72, and cleans the shared files of vanished endpoints, D-73); before that step 5 (the tray shows the install service's news, D-70); before that step 4 (the install service, D-69); before that M4 done (step 7): the tray runs with two registered endpoints at once, each with its own config and shared memory; rules per device and per application and global shortcuts work on both (D-60..D-62). Everything checked in `audiodg` on the desktop. Everything below marked "exists" is in `crates/`.
+Last updated: every managed device owns a config file, made at registration (D-87); before that M6 step 10 (undo and redo of the chain, D-86); before that M6 step 9 (CPU and latency per effect, `MODE_FAULTED`, D-85); before that M6 step 8 (A/B between two variants of the chain, D-84); before that M6 step 7 (the spectrum before and after the chain, computed in the engine and shown under the editor, D-83); before that M6 step 5 (the screens of `sfx-ui`, D-80) and the engine format check (D-81: the APO publishes `CONFIG_FORMAT` in the shared memory, the window warns when it is older); before that M5 closed (step 6: the install service follows a device to a new endpoint, D-71, restarts audio after a repair, D-72, and cleans the shared files of vanished endpoints, D-73); before that step 5 (the tray shows the install service's news, D-70); before that step 4 (the install service, D-69); before that M4 done (step 7): the tray runs with two registered endpoints at once, each with its own config and shared memory; rules per device and per application and global shortcuts work on both (D-60..D-62). Everything checked in `audiodg` on the desktop. Everything below marked "exists" is in `crates/`.
 
 ## Big picture
 
@@ -90,7 +90,8 @@ Rules that keep the structure honest:
   drops the overlay.
 - **Per endpoint (M4 step 4, D-49, D-60; per-application rules are step 5, D-51):** the APO
   reads `config\<endpoint-id>.json` and falls back to `config.json`, and notices when the file
-  appears or goes. The tray applies a preset to an endpoint by an atomic write of that file; a rule
+  appears or goes. Since D-87 every managed device has its own file (made by `device add`, `device
+  adopt` and the install service's look, in `sfx_ipc::own_config`), so the fallback is only a safety net. The tray applies a preset to an endpoint by an atomic write of that file; a rule
   of `tray.json` does it at start for an endpoint that has no file yet. Every command works on one
   endpoint: the named one, else the Windows default device, else the only managed one.
 - **Per application (M4 step 5, D-51, D-61):** once a second the tray's loop asks Windows for the

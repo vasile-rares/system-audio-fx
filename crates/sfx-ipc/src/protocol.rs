@@ -246,8 +246,8 @@ pub struct DevicesResult {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceResetResult {
     pub id: String,
-    /// `false` when the endpoint had no file of its own.
-    pub removed: bool,
+    /// `false` when the endpoint had no file of its own before the reset.
+    pub replaced: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

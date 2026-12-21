@@ -25,6 +25,7 @@ use sfx_ipc::layout::{
     SPECTRUM_OUTPUT_WORD, SPECTRUM_PER_OCTAVE, SPECTRUM_REQUEST_WORD, SPECTRUM_SEQUENCE_WORD,
     SPECTRUM_VERSION_WORD, key_hash,
 };
+use sfx_ipc::own_config;
 use sfx_ipc::paths::{self, DEFAULT_ENDPOINT, normalize_endpoint_id};
 use sfx_ipc::protocol::{
     ClearResult, ConfigGetResult, ConfigSetParams, ConfigSetResult, CostResult, DeviceEntry,
@@ -589,26 +590,23 @@ impl Service {
         Ok(DevicesResult { devices })
     }
 
-    /// Removes the endpoint's own config file, so it follows `config.json` again (D-60).
+    /// Gives the endpoint's own config file the starting text again (a copy of `config.json`, D-87),
+    /// so the device keeps a file of its own and starts over.
     fn device_reset(&self, target: &Target) -> Result<DeviceResetResult, Failure> {
         if target.id == DEFAULT_ENDPOINT {
             return Err((
                 code::BAD_PARAMS,
-                "the shared default is config.json itself; there is no endpoint file to remove \
+                "the shared default is config.json itself; there is no endpoint file to reset \
                  (name an endpoint with --device)"
                     .into(),
             ));
         }
-        let removed = match fs::remove_file(self.locations.config_of(&target.id)) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-            Err(error) => {
-                return Err((
-                    code::INTERNAL,
-                    format!("cannot remove the endpoint's config: {error}"),
-                ));
-            }
-        };
+        let replaced = own_config::reset(&self.locations.config_dir, &target.id).map_err(|e| {
+            (
+                code::INTERNAL,
+                format!("cannot reset the endpoint's config: {e}"),
+            )
+        })?;
         let mut state = TrayState::load(&self.locations.tray);
         state.forget_preset(&target.id);
         state.forget_rule(&target.id);
@@ -616,7 +614,7 @@ impl Service {
         self.clear_file(&target.id);
         Ok(DeviceResetResult {
             id: target.id.clone(),
-            removed,
+            replaced,
         })
     }
 
@@ -2003,7 +2001,7 @@ mod tests {
     }
 
     #[test]
-    fn device_reset_gives_the_endpoint_back_to_the_default_file() {
+    fn device_reset_gives_the_endpoint_a_fresh_copy_of_the_default_file() {
         let fixture = Fixture::new("t-reset")
             .with_config(CONFIG)
             .with_preset("Loud", LOUD)
@@ -2014,14 +2012,17 @@ mod tests {
             reset,
             DeviceResetResult {
                 id: HYPERX.into(),
-                removed: true
+                replaced: true
             }
         );
-        assert!(!fixture.endpoint_file_of(HYPERX).exists());
-        assert_eq!(fixture.config_text(), CONFIG);
+        assert_eq!(
+            fs::read_to_string(fixture.endpoint_file_of(HYPERX)).unwrap(),
+            CONFIG,
+            "the device keeps a file of its own, now a copy of config.json"
+        );
 
         let again: DeviceResetResult = fixture.result_for(HYPERX, "device_reset", Value::Null);
-        assert!(!again.removed, "nothing left to remove");
+        assert!(again.replaced, "the file is there to be replaced again");
         let presets: PresetsResult = fixture.result_for(HYPERX, "presets", Value::Null);
         assert!(
             !presets.presets[0].current,
@@ -2266,7 +2267,11 @@ mod tests {
         );
         let _: DeviceResetResult = fixture.result_for(HYPERX, "device_reset", Value::Null);
         assert!(fixture.service.resumable().is_empty());
-        assert!(!fixture.endpoint_file_of(HYPERX).exists());
+        assert_eq!(
+            fixture.text_of(HYPERX),
+            CONFIG,
+            "back to the default's text"
+        );
     }
 
     #[test]

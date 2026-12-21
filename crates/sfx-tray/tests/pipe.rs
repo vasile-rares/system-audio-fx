@@ -316,7 +316,7 @@ fn a_client_can_list_the_devices_and_name_one_over_the_pipe() {
 
     let mut named = setup.client().with_endpoint(Some(HYPERX));
     assert_eq!(named.status().unwrap().endpoints[0].id, HYPERX);
-    assert!(!named.device_reset().unwrap().removed);
+    assert!(!named.device_reset().unwrap().replaced);
 
     let mut wrong = setup
         .client()

@@ -1006,6 +1006,20 @@ would be dozens), undo only for structure changes, inverse commands instead of c
 per kind of edit to keep right, for a saving of a few KB), one history across A and B, a history
 saved on disk, keys that also work inside a text field.
 
+### D-87 · Every managed device owns a config file, made when it is registered
+`device add` and `device adopt` make `config\<guid>.json` as a copy of `config.json` (an empty
+chain if that is missing or not JSON with a `version`); the install service does the same at every
+look for a managed device that has none (the ones registered before this, or a deleted file) and
+never touches a file that is there. The file is made by a hard link of a temporary file, so a
+preset applied in the same moment is not overwritten. A device that moves to a new endpoint (D-71)
+takes its file along first; the new file is made only if there was none. `device reset` no longer
+deletes the file: it replaces it with a fresh copy of `config.json`, so the device never goes back
+to following the shared file (the reply field `removed` became `replaced`). `config.json` stays as
+the APO's last fallback and as the starting text. Rejected: making the file in the tray (not
+running at install time), keeping `device reset` as a delete (the service would remake the file
+within minutes), an empty chain for every new device (a device would go quiet when the owner had
+set a shared sound).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

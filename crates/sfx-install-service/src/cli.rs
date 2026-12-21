@@ -22,7 +22,7 @@ use sfx_install_service::system::{ClassState, DllState, System, observe};
 use sfx_install_service::watcher::Event;
 use sfx_install_service::winservice;
 use sfx_install_service::winsys::WindowsSystem;
-use sfx_ipc::paths;
+use sfx_ipc::{own_config, paths};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -402,7 +402,18 @@ fn device_add(id: &str, slot: Option<Slot>, replace: bool, restart_audio: bool) 
     save_config(&config)
         .context("the registration was written but not saved: run `device remove` for this id")?;
     println!("Registered {id} in the {used} slot.");
+    make_own_config(&id);
     after_change(restart_audio)
+}
+
+/// The device's own config file (D-87). The registration is done by now, so a failure here is only
+/// said: the service makes the file at its next look.
+fn make_own_config(id: &str) {
+    match own_config::ensure(&paths::config_dir(), id) {
+        Ok(true) => println!("Made its own config file: {id}.json (a copy of config.json)."),
+        Ok(false) => println!("It already has its own config file."),
+        Err(e) => println!("Could not make its own config file ({e}); the service will."),
+    }
 }
 
 fn device_remove(id: &str, restart_audio: bool) -> Result<()> {
@@ -450,6 +461,7 @@ fn device_adopt(old: &str, new: &str, restart_audio: bool) -> Result<()> {
         }
         SettingsMove::Failed(why) => println!("Could not move the effect settings: {why}"),
     }
+    make_own_config(&new_id);
     after_change(restart_audio)
 }
 

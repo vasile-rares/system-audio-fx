@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use sfx_ipc::files::write_atomic;
 pub use sfx_ipc::log::Level;
+use sfx_ipc::own_config;
 use sfx_ipc::paths::normalize_endpoint_id;
 
 use crate::adopt::{Followed, SettingsMove, follow, learn_identities};
@@ -108,6 +109,7 @@ impl<S: System> Checker<S> {
         let mut log = Vec::new();
         self.reload_config(&mut log);
         self.follow_devices(now, &mut log);
+        self.ensure_own_configs(&mut log);
 
         let observed = match observe(&self.system, &self.config) {
             Ok(observed) => observed,
@@ -284,6 +286,31 @@ impl<S: System> Checker<S> {
                 Level::Error,
                 format!("cannot write {}: {e}", self.config_path.display()),
             ));
+        }
+    }
+
+    /// Gives every managed device the config file of its own (D-87): the ones registered before
+    /// that rule, and the ones whose file somebody deleted. After `follow_devices`, so a device
+    /// that moved to a new endpoint has taken its file along first.
+    fn ensure_own_configs(&mut self, log: &mut Vec<LogLine>) {
+        for device in &self.config.devices {
+            match own_config::ensure(&self.settings_dir, &device.id) {
+                Ok(true) => log.push(LogLine::new(
+                    Level::Info,
+                    format!("{}: made its own config file", device.id),
+                )),
+                Ok(false) => {}
+                Err(e) => {
+                    let key = format!("own-config {}: {e}", device.id);
+                    if !self.told_failures.contains(&key) {
+                        self.told_failures.push(key);
+                        log.push(LogLine::new(
+                            Level::Warn,
+                            format!("{}: cannot make its own config file: {e}", device.id),
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -808,5 +835,56 @@ mod tests {
             fs::read_to_string(f.dir.join("install.json")).unwrap(),
             "{ not json"
         );
+    }
+
+    #[test]
+    fn a_managed_device_gets_its_own_config_file_as_a_copy_of_the_shared_one() {
+        let mut f = Fixture::new("own-config");
+        let config = f.dir.join("config");
+        fs::create_dir_all(&config).unwrap();
+        let shared = r#"{ "version": 1, "chain": [] }"#;
+        fs::write(config.join("config.json"), shared).unwrap();
+
+        let log = f.checker.check(1000);
+        assert!(
+            texts(&log).contains("made its own config file"),
+            "{}",
+            texts(&log)
+        );
+        let own = config.join(format!("{A}.json"));
+        assert_eq!(fs::read_to_string(&own).unwrap(), shared);
+
+        // Edited by the owner, it is never touched again; deleted, it comes back.
+        fs::write(&own, "mine").unwrap();
+        let log = f.checker.check(1100);
+        assert!(!texts(&log).contains("own config"), "{}", texts(&log));
+        assert_eq!(fs::read_to_string(&own).unwrap(), "mine");
+        fs::remove_file(&own).unwrap();
+        f.checker.check(1200);
+        assert_eq!(fs::read_to_string(&own).unwrap(), shared);
+    }
+
+    #[test]
+    fn a_followed_device_keeps_its_own_file_and_no_extra_one_is_made_for_the_old_id() {
+        let mut f = Fixture::new("follow-own");
+        f.checker.system.endpoint(A).identity = Some(identity());
+        f.checker.check(1000);
+        let config = f.dir.join("config");
+        fs::write(config.join(format!("{A}.json")), "tuned").unwrap();
+        f.checker.system.endpoints.remove(A);
+        f.checker.system.endpoint(NEW).identity = Some(identity());
+        f.checker
+            .system
+            .put_foreign(NEW, Slot::Efx, "{11111111-2222-3333-4444-555555555555}");
+        let mut saved = InstallConfig::load(&f.dir.join("install.json")).unwrap();
+        saved.devices[0].replace = true;
+        saved.save(&f.dir.join("install.json")).unwrap();
+
+        f.checker.check(1100);
+        assert_eq!(
+            fs::read_to_string(config.join(format!("{NEW}.json"))).unwrap(),
+            "tuned"
+        );
+        assert!(!config.join(format!("{A}.json")).exists());
     }
 }
