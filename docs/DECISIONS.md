@@ -1020,6 +1020,20 @@ running at install time), keeping `device reset` as a delete (the service would 
 within minutes), an empty chain for every new device (a device would go quiet when the owner had
 set a shared sound).
 
+### D-88 · A test counts allocator calls on the audio thread
+The test binaries of `sfx-apo` install their own global allocator that counts `alloc`, `realloc`
+and `dealloc` on the thread that is processing, only while it processes. `alloc.rs` drives
+`Processor::process` through live values, a new graph, silence, a long block, NaN, a trip and
+back, with spectrum and cost on; `com.rs` counts around `APOProcess`. The panic path is left out.
+Rejected: `assert_no_alloc` (old, and about 40 lines of our own do it), reading the code only.
+
+### D-89 · The legacy EFX value works next to composite effect keys
+The laptop's Realtek speakers hold their effects only in the composite values
+(`{d04e05a6-...},13..15`), which we neither read nor write, so `device list` shows the three slots
+free. Writing the legacy EFX value (`,7`) worked anyway: the APO processed the sound (measured
+2026-12-26). Not checked: whether Realtek's own endpoint effects still run next to ours. Rejected
+for now: writing the composite values (more to back up and repair, and no case that needs it yet).
+
 ## Open
 
 Decided when the roadmap reaches them; ask the owner first.

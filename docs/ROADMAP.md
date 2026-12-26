@@ -16,8 +16,8 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 | M0 | Setup | done |
 | M1 | DSP core, offline | done |
 | M2 | APO spike (go / no-go) | done: **go** (D-32, D-33) |
-| M3 | Engine inside the APO | done on the desktop (D-35..D-44); laptop (MFX) not retested |
-| M4 | Tray service and IPC | done on the desktop (D-45..D-62); laptop not retested |
+| M3 | Engine inside the APO | done on the desktop (D-35..D-44) and on the laptop speakers (D-89) |
+| M4 | Tray service and IPC | done on the desktop (D-45..D-62) and on the laptop speakers (D-89) |
 | M5 | Install service | done: steps 1-6 run on the desktop (D-66..D-73) |
 | M6 | Interface | in progress: step 1 (spike) done, step 2 (pipe) done in code (D-76), steps 1-5 done (D-76..D-80), step 6 (real test) running on the desktop (D-81, D-82), step 7 (spectrum before/after, D-83) done, step 8 (A/B, D-84) done, step 9 (CPU and latency, D-85) done, step 10 (undo and redo, D-86) done |
 | M7 | Next effects | |
@@ -115,6 +115,9 @@ platform risk (a custom APO loading on Windows 11, §13) before building anythin
 - **M6 in progress:** decided with `/grilling` (D-74, D-75): GPUI `=0.3.0` with `gpui-component
   =1.0.0`, steps listed under M6 below; step 1 (the spike) is built (`sfx-ui`: GPUI window, five draggable EQ points, light/dark/follow-Windows theme, frames per second shown; debug and `--release` builds clean, clippy and 2 tests pass) and the owner looked at it: it works well ("merge frumos"), so GPUI stays (D-74). **Step 2 is done in code** (D-76): `config_get`, `config_set` and `effect_types` in the tray, a revision that is a hash of the file, `sfx-engine::catalog`, `PipeClient` methods and `sfx-ctl config get|set` / `effect-types`; 644 tests pass; not run against the real tray on the desktop yet. **Step 3 is done** (D-77): the curve comes from `sfx-engine` (`Node::response_db`, `Band::response_db`, `ParametricEq::response_db`), and matches a real sine through the real graph within 0.05 dB; 649 tests pass. **Step 4 is done** (D-78, D-79): the library `sfx-ui` (`Chain`, `Catalog`, `Axes`, `Link`), the new `bypass` field of a node, the window now draws the engine's curve and drags through `Chain`; 676 tests pass. **Step 5 is done** (D-80): the real screens in `sfx-ui` (signal path with drag-to-reorder, bypass and remove, EQ plot with typed values, preamp and balance faders, meters, device and preset menus, notices, light and dark), the tray item "Open interface", and `examples/dev_tray.rs` to run the window without the real tray; checked by eye with screenshots against that stand-in, and the workspace tests, clippy and fmt pass. Step 6 then ran on the desktop (D-81, D-82: the engine format check and automatic node ids; the owner's verdict: it runs smoothly). **Step 7 is done** (D-83; the owner checked it on real audio). **Step 8 is done** (D-84; the owner checked it on real audio): A/B between two variants of the chain, with an estimated loudness difference. **Step 9 is done** (D-85; the owner checked the figures on real audio): CPU and latency per effect and in total, measured only while a window looks, and `MODE_FAULTED`; the spectrum before and after the whole chain is computed in the engine and shown in a panel under the editor (step 7). **Step 10 is done** (D-86; the owner tried it on the desktop and it works): undo and redo of the chain (Ctrl+Z, Ctrl+Y, two header buttons, a step per gesture, a history for each A/B variant); tests, clippy and fmt pass.
 - **After M6 step 10 (D-87):** every managed device now has a config file of its own, made when it is registered (a copy of `config.json`); `device reset` gives a fresh copy instead of deleting the file. Tests, clippy and fmt pass; not yet run on the desktop (the two registered devices get their files at the service's next look, after it is updated).
+- **Laptop (2026-12-26, D-89):** the current build, installed with `install` and `device add`,
+  runs on the Realtek speakers in the EFX slot: the owner tested it and it works. The AirPods (MFX,
+  needs `--slot mfx --replace`) were not retested. It is left installed.
 - **Open questions:** the licence is decided later (the config format is decided, D-35; the UI
   framework, D-74).
 - **Known gap from M1:** closed in M3 step 2 (the `Runner` skips silence) and used by the APO since step 3.
@@ -231,7 +234,8 @@ the checks:
 2. **Pipe and minimal tray** (D-48, D-55..D-57): **done, run on the desktop (D-57).**
    `tokio` server, JSON lines, current user only; `sfx-ctl` (`status` with meters, `params`,
    `set`, `clear`); no icon yet; `sfx-tray` is a console program for now. Still open from step 1:
-   `MODE_FAULTED` is never written and `cpu_permille` stays 0.
+   `MODE_FAULTED` is never written and `cpu_permille` stays 0. (Later, D-85: `MODE_FAULTED` is
+   written and the cost figures have their own words; `cpu_permille` stays unused.)
 3. **Presets and icon** (D-50, D-52, D-58, D-59; 3a presets and `save` done, 3b icon and menu done): `presets\*.json`, atomic write into the config, `tray.json`,
    `tray-icon` menu, single instance, autostart option (off by default).
 4. **Rules per device** (D-49, D-60) - **done, run on the desktop**: the APO finds its endpoint ID and reads
@@ -381,6 +385,13 @@ From §8, "Next" group: compressor, expander, gate; loudness levelling; crossfee
 microphone chain (gate, compressor, de-esser, EQ). Then convolution (impulse responses)
 and AutoEq headphone profile lookup.
 
+- **Sample-rate conversion for impulse responses:** a file at another rate than the device is
+  converted with good quality when it is loaded, off the audio thread. The EQ needs none: the
+  APO gets and returns the same rate.
+- **SIMD (AVX2, AVX-512 where available):** only where a benchmark shows it pays, with a check of
+  the CPU at run time. Convolution is the first candidate; a stereo biquad gains little (two
+  channels side by side, and each sample needs the one before).
+
 ## M8 · External plugins (CLAP, VST3)
 
 - New crate `sfx-plugin-host`: CLAP (via `clack`) first, then VST3; both behind `Effect`.
@@ -389,11 +400,15 @@ and AutoEq headphone profile lookup.
 
 ## M9 · AI features
 
-- RNNoise noise suppression on the microphone (the only AI on the audio path, §10).
+- RNNoise noise suppression on the microphone (the only AI on the audio path, §10). It works at
+  48 kHz only: a microphone at another rate needs real-time sample-rate conversion around it (no
+  allocation; its latency is declared), or stays without suppression (open).
 - MCP server in the tray service exposing the app's own commands.
 
 ## R · First public release
 
 - Choose the licence (GPL-3.0, MIT or other).
 - Installer with admin rights, signed binaries.
+- Check whether our unsigned DLL loads on a PC without `DisableProtectedAudioDG=1`. The laptop has
+  it set (probably by Equalizer APO) and nothing of ours sets it.
 - User documentation, including known limits (exclusive mode, RAW mode in call apps).

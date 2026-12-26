@@ -3,6 +3,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+mod alloc_counter;
+
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::path::PathBuf;
@@ -152,8 +154,11 @@ fn process(apo: &impl Interface, input: &[f32], flags: i32, in_place: bool) -> V
     let rt: IAudioProcessingObjectRT = apo.cast().unwrap();
     let inputs = [&input_property as *const APO_CONNECTION_PROPERTY];
     let mut outputs = [&mut output_property as *mut APO_CONNECTION_PROPERTY];
-    // SAFETY: valid one-element arrays of pointers to live properties and buffers.
-    unsafe { rt.APOProcess(1, inputs.as_ptr(), 1, outputs.as_mut_ptr()) };
+    let allocations = alloc_counter::counting(|| {
+        // SAFETY: valid one-element arrays of pointers to live properties and buffers.
+        unsafe { rt.APOProcess(1, inputs.as_ptr(), 1, outputs.as_mut_ptr()) };
+    });
+    assert_eq!(allocations, 0, "APOProcess called the allocator");
 
     assert_eq!(output_property.u32ValidFrameCount, frames);
     assert_eq!(output_property.u32BufferFlags.0, flags);

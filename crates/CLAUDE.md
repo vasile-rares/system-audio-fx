@@ -24,6 +24,9 @@ Code that runs inside `Effect::process` (and anything it calls):
 - coefficients are recomputed off the audio thread; parameters are smoothed;
 - denormals flushed to zero; NaN or severe clipping → bypass.
 
+[sfx-apo/tests/alloc.rs](sfx-apo/tests/alloc.rs) fails when processing allocates or frees. A new
+thing the audio thread can do (an effect, a message, a tap) gets its step in that test.
+
 Targets: about 5 ms or less of added latency, 1-2 % of one CPU core for a typical chain,
 close to zero CPU during silence.
 

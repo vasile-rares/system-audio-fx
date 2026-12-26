@@ -111,7 +111,9 @@ Rules that keep the structure honest:
 
 `Runner::process` and everything it calls: no allocation, locks, I/O, logging or panicking
 paths; graphs reach it and leave it only through two lock-free queues. Details in
-[crates/CLAUDE.md](../crates/CLAUDE.md).
+[crates/CLAUDE.md](../crates/CLAUDE.md). The "no allocation" part is checked: the tests
+[alloc.rs](../crates/sfx-apo/tests/alloc.rs) and [com.rs](../crates/sfx-apo/tests/com.rs) count
+allocator calls on the processing thread and fail on the first one (D-88).
 
 ## Measured cost
 

@@ -862,6 +862,18 @@ channels of a surround frame.
   window's root names its context and a focused text field adds `Input`, so the same keys mean "undo
   the chain" outside a field and "undo the text" inside it.
 
+## Replacing the allocator in a test: `GlobalAlloc`, `thread_local!` (D-88)
+
+- `#[global_allocator] static A: Counting = Counting;` replaces `malloc`/`free` for the whole
+  binary, like overriding the global `operator new` / `delete` in C++. Each file in `tests/` is its
+  own binary, so only the tests that declare it are affected.
+- `GlobalAlloc` is an `unsafe trait`: the compiler cannot check what an allocator promises, so
+  the `impl` is marked `unsafe` and we only forward to `System`.
+- `thread_local!` with `const { ... }` is C++ `thread_local` / C# `[ThreadStatic]`. The constant
+  initialiser matters here: reading it must not allocate, or the allocator would call itself.
+- `mod alloc_counter;` in two test files compiles the same source into both, roughly a shared
+  `.cpp` added to two projects. It sits in a folder so Cargo does not take it for a test of its own.
+
 ## Common surprises
 
 - Variables are immutable by default: `let mut x`.
